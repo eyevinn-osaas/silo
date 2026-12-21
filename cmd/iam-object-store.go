@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +88,10 @@ func (iamOS *IAMObjectStore) getUsersSysType() UsersSysType {
 }
 
 func (iamOS *IAMObjectStore) saveIAMConfig(ctx context.Context, item any, objPath string, opts ...options) error {
+	if iamConfigNameUnstorable(objPath) {
+		// What a single drive reports for the same key.
+		return ObjectNameInvalid{Bucket: minioMetaBucket, Object: objPath}
+	}
 	json := jsoniter.ConfigCompatibleWithStandardLibrary
 	data, err := json.Marshal(item)
 	if err != nil {
@@ -108,7 +113,10 @@ func (iamOS *IAMObjectStore) saveIAMConfig(ctx context.Context, item any, objPat
 	return nil
 }
 
-func decryptData(data []byte, objPath string) ([]byte, error) {
+func decryptData(ctx context.Context, data []byte, objPath string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if utf8.Valid(data) {
 		return data, nil
 	}
@@ -118,13 +126,17 @@ func decryptData(data []byte, objPath string) ([]byte, error) {
 		return pdata, nil
 	}
 	if GlobalKMS != nil {
-		pdata, err = config.DecryptBytes(GlobalKMS, data, kms.Context{
+		pdata, err = config.DecryptBytes(ctx, GlobalKMS, data, kms.Context{
 			minioMetaBucket: path.Join(minioMetaBucket, objPath),
 		})
 		if err == nil {
 			return pdata, nil
 		}
-		pdata, err = config.DecryptBytes(GlobalKMS, data, kms.Context{
+		// Cancellation must not trigger the legacy associated-data fallback.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pdata, err = config.DecryptBytes(ctx, GlobalKMS, data, kms.Context{
 			minioMetaBucket: objPath,
 		})
 		if err == nil {
@@ -134,12 +146,59 @@ func decryptData(data []byte, objPath string) ([]byte, error) {
 	return nil, err
 }
 
+// iamConfigNameUnstorable reports whether a valid key has a component
+// too long to store. Ignore total path length because a drive move may
+// put an existing record over that limit.
+//
+// Check before contacting the drives. Their individual ENAMETOOLONG
+// errors include different paths and can surface as a quorum failure.
+func iamConfigNameUnstorable(objPath string) bool {
+	if checkBucketAndObjectNames(context.Background(), minioMetaBucket, objPath) != nil {
+		return false
+	}
+	for component := range strings.SplitSeq(objPath, SlashSeparator) {
+		if iamConfigComponentTooLong(component, runtime.GOOS) {
+			return true
+		}
+	}
+	return false
+}
+
+// iamConfigComponentTooLong applies the drive's byte limit even when
+// checkPathLength counts fewer characters. On macOS and Windows, UTF-8
+// byte length alone only proves that an ASCII name is too long.
+func iamConfigComponentTooLong(component, goos string) bool {
+	if len(component) <= 255 {
+		return false
+	}
+	switch goos {
+	case globalMacOSName, globalWindowsOSName:
+		return utf8.RuneCountInString(component) == len(component)
+	default:
+		return true
+	}
+}
+
+// iamConfigNameTooLong identifies length errors for unstorable keys.
+func iamConfigNameTooLong(objPath string, err error) bool {
+	var invalid ObjectNameInvalid
+	if !errors.Is(err, errFileNameTooLong) && !errors.As(err, &invalid) {
+		return false
+	}
+	return iamConfigNameUnstorable(objPath)
+}
+
 func (iamOS *IAMObjectStore) loadIAMConfigBytesWithMetadata(ctx context.Context, objPath string) ([]byte, ObjectInfo, error) {
+	if iamConfigNameUnstorable(objPath) {
+		// A missing record, not a storage failure: lookups of the
+		// identity proceed, while saving its record still fails.
+		return nil, ObjectInfo{}, errConfigNotFound
+	}
 	data, meta, err := readConfigWithMetadata(ctx, iamOS.objAPI, objPath, ObjectOptions{})
 	if err != nil {
 		return nil, meta, err
 	}
-	data, err = decryptData(data, objPath)
+	data, err = decryptData(ctx, data, objPath)
 	if err != nil {
 		return nil, meta, err
 	}
@@ -251,15 +310,21 @@ func (iamOS *IAMObjectStore) loadPolicyDocs(ctx context.Context, m map[string]Po
 			return item.Err
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		policyName := path.Dir(item.Item)
 		if err := iamOS.loadPolicyDoc(ctx, policyName, m); err != nil && !errors.Is(err, errNoSuchPolicy) {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (iamOS *IAMObjectStore) loadSecretKey(ctx context.Context, user string, userType IAMUserType) (string, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return "", errNoSuchUser
+	}
 	var u UserIdentity
 	err := iamOS.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -268,13 +333,16 @@ func (iamOS *IAMObjectStore) loadSecretKey(ctx context.Context, user string, use
 		}
 		return "", err
 	}
-	if u.Deleted {
+	if u.Deleted || !u.bindAccessKey(user) {
 		return "", errNoSuchUser
 	}
 	return u.Credentials.SecretKey, nil
 }
 
 func (iamOS *IAMObjectStore) loadUserIdentity(ctx context.Context, user string, userType IAMUserType) (UserIdentity, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return UserIdentity{}, errNoSuchUser
+	}
 	var u UserIdentity
 	err := iamOS.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -293,11 +361,11 @@ func (iamOS *IAMObjectStore) loadUserIdentity(ctx context.Context, user string, 
 
 	if u.Credentials.IsExpired() {
 		bestEffortIAMExpiration(ctx, iamOS, getUserIdentityPath(user, userType))
-		return u, errNoSuchUser
+		return UserIdentity{}, errNoSuchUser
 	}
 
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = user
+	if !u.bindAccessKey(user) {
+		return UserIdentity{}, errNoSuchUser
 	}
 
 	if u.Credentials.SessionToken != "" {
@@ -376,7 +444,7 @@ func (iamOS *IAMObjectStore) loadUsers(ctx context.Context, userType IAMUserType
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (iamOS *IAMObjectStore) loadGroup(ctx context.Context, group string, m map[string]GroupInfo) error {
@@ -408,7 +476,7 @@ func (iamOS *IAMObjectStore) loadGroups(ctx context.Context, m map[string]GroupI
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (iamOS *IAMObjectStore) loadMappedPolicyWithRetry(ctx context.Context, name string, userType IAMUserType, isGroup bool, m *xsync.MapOf[string, MappedPolicy], retries int) error {
@@ -507,7 +575,7 @@ func (iamOS *IAMObjectStore) loadMappedPolicies(ctx context.Context, userType IA
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 var (
@@ -567,7 +635,9 @@ func (iamOS *IAMObjectStore) listAllIAMConfigItems(ctx context.Context) (res map
 
 		res[listKey] = append(res[listKey], trimmedItem)
 	}
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -891,8 +961,8 @@ func listIAMConfigItems(ctx context.Context, objAPI ObjectLayer, pathPrefix stri
 				select {
 				case ch <- itemOrErr[string]{Err: obj.Err}:
 				case <-ctx.Done():
-					return
 				}
+				return
 			}
 			item := strings.TrimPrefix(obj.Item.Name, pathPrefix)
 			item = strings.TrimSuffix(item, SlashSeparator)

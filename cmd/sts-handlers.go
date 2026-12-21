@@ -18,8 +18,8 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -37,7 +37,7 @@ import (
 	"github.com/minio/minio/internal/auth"
 	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/config/identity/openid"
-	"github.com/minio/minio/internal/hash/sha256"
+	"github.com/minio/minio/internal/handlers"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
@@ -101,7 +101,10 @@ const (
 )
 
 var (
-	errLDAPAuthenticationFailed   = errors.New("LDAP authentication failed")
+	// One message for unknown users and wrong passwords. The console tries
+	// the built-in login (root, access keys) only when the LDAP error says
+	// "not found", so the message keeps those words.
+	errLDAPAuthenticationFailed   = errors.New("LDAP authentication failed: user not found or invalid password")
 	globalSTSLDAPLoginRateLimiter = newSTSLDAPLoginRateLimiter(time.Minute/time.Duration(stsLDAPLoginBurst), stsLDAPLoginBurst, stsLDAPLoginEntryTTL)
 )
 
@@ -117,7 +120,7 @@ func (c stsClaims) populateSessionPolicy(form url.Values) error {
 		return nil
 	}
 
-	sessionPolicy, err := policy.ParseConfig(bytes.NewReader([]byte(sessionPolicyStr)))
+	sessionPolicy, err := parseSessionPolicyStrictBytes([]byte(sessionPolicyStr))
 	if err != nil {
 		return err
 	}
@@ -152,7 +155,8 @@ func registerSTSRouter(router *mux.Router) {
 	// Initialize STS.
 	sts := &stsAPIHandlers{}
 
-	// STS Router
+	// STS forms and successful responses contain credentials. Use header-only
+	// tracing for every route, retaining the usual error response diagnostics.
 	stsRouter := router.NewRoute().PathPrefix(SlashSeparator).Subrouter()
 
 	// Assume roles with no JWT, handles AssumeRole.
@@ -161,41 +165,41 @@ func registerSTSRouter(router *mux.Router) {
 		authOk := wildcard.MatchSimple(signV4Algorithm+"*", r.Header.Get(xhttp.Authorization))
 		noQueries := len(r.URL.RawQuery) == 0
 		return ctypeOk && authOk && noQueries
-	}).HandlerFunc(httpTraceAll(sts.AssumeRole))
+	}).HandlerFunc(httpTraceHdrs(sts.AssumeRole))
 
 	// Assume roles with JWT handler, handles both ClientGrants and WebIdentity.
 	stsRouter.Methods(http.MethodPost).MatcherFunc(func(r *http.Request, rm *mux.RouteMatch) bool {
 		ctypeOk := wildcard.MatchSimple("application/x-www-form-urlencoded*", r.Header.Get(xhttp.ContentType))
 		noQueries := len(r.URL.RawQuery) == 0
 		return ctypeOk && noQueries
-	}).HandlerFunc(httpTraceAll(sts.AssumeRoleWithSSO))
+	}).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithSSO))
 
 	// AssumeRoleWithClientGrants
-	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceAll(sts.AssumeRoleWithClientGrants)).
+	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithClientGrants)).
 		Queries(stsAction, clientGrants).
 		Queries(stsVersion, stsAPIVersion).
 		Queries(stsToken, "{Token:.*}")
 
 	// AssumeRoleWithWebIdentity
-	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceAll(sts.AssumeRoleWithWebIdentity)).
+	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithWebIdentity)).
 		Queries(stsAction, webIdentity).
 		Queries(stsVersion, stsAPIVersion).
 		Queries(stsWebIdentityToken, "{Token:.*}")
 
 	// AssumeRoleWithLDAPIdentity
-	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceAll(sts.AssumeRoleWithLDAPIdentity)).
+	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithLDAPIdentity)).
 		Queries(stsAction, ldapIdentity).
 		Queries(stsVersion, stsAPIVersion).
 		Queries(stsLDAPUsername, "{LDAPUsername:.*}").
 		Queries(stsLDAPPassword, "{LDAPPassword:.*}")
 
 	// AssumeRoleWithCertificate
-	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceAll(sts.AssumeRoleWithCertificate)).
+	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithCertificate)).
 		Queries(stsAction, clientCertificate).
 		Queries(stsVersion, stsAPIVersion)
 
 	// AssumeRoleWithCustomToken
-	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceAll(sts.AssumeRoleWithCustomToken)).
+	stsRouter.Methods(http.MethodPost).HandlerFunc(httpTraceHdrs(sts.AssumeRoleWithCustomToken)).
 		Queries(stsAction, customTokenIdentity).
 		Queries(stsVersion, stsAPIVersion)
 }
@@ -241,6 +245,37 @@ func checkAssumeRoleAuth(ctx context.Context, r *http.Request) (auth.Credentials
 	return user, ErrNone
 }
 
+// checkSTSAction honors local denies even when an authorization plugin
+// handles later requests. An explicit STS allow is never required.
+func checkSTSAction(r *http.Request, action policy.Action, cred auth.Credentials, claims map[string]any, duration time.Duration, policies ...string) STSErrorCode {
+	// Like CurrentPolicies, GetCombinedPolicy skips confirmed missing names
+	// but returns a load error if the policy set could be incomplete.
+	combined, err := globalIAMSys.GetCombinedPolicy(policies...)
+	if err != nil {
+		iamLogIf(r.Context(), err)
+		return ErrSTSInternalError
+	}
+	if combined.IsEmpty() {
+		return ErrSTSNone
+	}
+
+	// Newly issued credentials carry claims only in the signed token.
+	cred.Claims = claims
+	// getConditionValues rebuilds Form from the query. Preserve the parsed POST.
+	values := getConditionValues(r.Clone(r.Context()), "", cred)
+	// Use whole seconds of the effective lifetime after defaults and provider limits.
+	values[stsDurationSeconds] = []string{strconv.FormatInt(int64(duration/time.Second), 10)}
+	if !combined.IsAllowed(policy.Args{
+		Action:          action,
+		DenyOnly:        true,
+		ConditionValues: values,
+		Claims:          claims,
+	}) {
+		return ErrSTSAccessDenied
+	}
+	return ErrSTSNone
+}
+
 func parseForm(r *http.Request) error {
 	if err := r.ParseForm(); err != nil {
 		return err
@@ -266,8 +301,8 @@ func getTokenSigningKey() (string, error) {
 	return secret, nil
 }
 
-// stsLDAPLoginRateLimiter throttles LDAP STS logins per source IP. It does not
-// bucket by username on purpose: a username-keyed bucket is shared across all
+// stsLDAPLoginRateLimiter limits LDAP password logins per source IP across
+// STS, FTP and SFTP. A username-keyed bucket would be shared across all
 // sources, so a single client sending bad-password attempts for a known account
 // could keep that account's bucket drained and lock the legitimate user out.
 //
@@ -277,108 +312,81 @@ func getTokenSigningKey() (string, error) {
 // sources (botnets, IPv6 address rotation) or the residual bind-timing side
 // channel; those are accepted limitations of an in-memory, per-source control.
 type stsLDAPLoginRateLimiter struct {
-	source *stsLDAPLoginKeyLimiterSet
-}
-
-type stsLDAPLoginReservation struct {
-	source *stsLDAPLoginKeyReservation
-}
-
-type stsLDAPLoginKeyLimiterSet struct {
 	mu          sync.Mutex
 	refillEvery time.Duration
 	burst       int
 	ttl         time.Duration
 	lastCleanup time.Time
-	entries     map[string]*stsLDAPLoginKeyLimiter
+	entries     map[string]*stsLDAPLoginBucket
 }
 
-type stsLDAPLoginKeyLimiter struct {
+type stsLDAPLoginBucket struct {
 	tokens     float64
 	lastRefill time.Time
 	lastSeen   time.Time
 	inFlight   int
 }
 
-type stsLDAPLoginKeyReservation struct {
-	set       *stsLDAPLoginKeyLimiterSet
-	entry     *stsLDAPLoginKeyLimiter
+type stsLDAPLoginReservation struct {
+	limiter   *stsLDAPLoginRateLimiter
+	entry     *stsLDAPLoginBucket
 	finalized bool
 }
 
 func newSTSLDAPLoginRateLimiter(refillEvery time.Duration, burst int, ttl time.Duration) *stsLDAPLoginRateLimiter {
 	return &stsLDAPLoginRateLimiter{
-		source: newSTSLDAPLoginKeyLimiterSet(refillEvery, burst, ttl),
-	}
-}
-
-func newSTSLDAPLoginKeyLimiterSet(refillEvery time.Duration, burst int, ttl time.Duration) *stsLDAPLoginKeyLimiterSet {
-	return &stsLDAPLoginKeyLimiterSet{
 		refillEvery: refillEvery,
 		burst:       burst,
 		ttl:         ttl,
-		entries:     make(map[string]*stsLDAPLoginKeyLimiter),
+		entries:     make(map[string]*stsLDAPLoginBucket),
 	}
 }
 
 func (l *stsLDAPLoginRateLimiter) Allow(sourceIP string) bool {
-	reservation := l.Reserve(sourceIP)
+	return l.allowAt(UTCNow(), sourceIP)
+}
+
+func (l *stsLDAPLoginRateLimiter) allowAt(now time.Time, sourceIP string) bool {
+	reservation := l.reserveAt(now, sourceIP)
 	if reservation == nil {
 		return false
 	}
-	reservation.Commit()
+	reservation.finalize(now, false)
 	return true
 }
 
 func (l *stsLDAPLoginRateLimiter) Reserve(sourceIP string) *stsLDAPLoginReservation {
+	return l.reserveAt(UTCNow(), sourceIP)
+}
+
+func (l *stsLDAPLoginRateLimiter) reserveAt(now time.Time, sourceIP string) *stsLDAPLoginReservation {
 	// An empty source IP means we could not identify the peer; do not throttle
 	// rather than collapse every such request into one shared bucket.
 	if sourceIP == "" {
 		return &stsLDAPLoginReservation{}
 	}
 
-	source := l.source.Reserve(UTCNow(), sourceIP)
-	if source == nil {
-		return nil
-	}
-	return &stsLDAPLoginReservation{source: source}
-}
-
-func (r *stsLDAPLoginReservation) Commit() {
-	if r == nil || r.source == nil {
-		return
-	}
-	r.source.CommitAt(UTCNow())
-	r.source = nil
-}
-
-func (r *stsLDAPLoginReservation) Cancel() {
-	if r == nil || r.source == nil {
-		return
-	}
-	r.source.CancelAt(UTCNow())
-	r.source = nil
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) Allow(now time.Time, key string) bool {
-	reservation := l.Reserve(now, key)
-	if reservation == nil {
-		return false
-	}
-	reservation.CommitAt(now)
-	return true
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) Reserve(now time.Time, key string) *stsLDAPLoginKeyReservation {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.lastCleanup.IsZero() || now.Sub(l.lastCleanup) >= l.ttl {
-		l.cleanup(now)
+		for key, entry := range l.entries {
+			if entry.inFlight == 0 && now.Sub(entry.lastSeen) > l.ttl {
+				delete(l.entries, key)
+			}
+		}
 		l.lastCleanup = now
 	}
 
-	entry := l.getOrCreateLocked(now, key)
+	entry, ok := l.entries[sourceIP]
+	if !ok {
+		entry = &stsLDAPLoginBucket{
+			tokens:     float64(l.burst),
+			lastRefill: now,
+			lastSeen:   now,
+		}
+		l.entries[sourceIP] = entry
+	}
 	l.refillLocked(now, entry)
 	if entry.tokens < 1 {
 		entry.lastSeen = now
@@ -388,35 +396,13 @@ func (l *stsLDAPLoginKeyLimiterSet) Reserve(now time.Time, key string) *stsLDAPL
 	entry.tokens--
 	entry.inFlight++
 	entry.lastSeen = now
-	return &stsLDAPLoginKeyReservation{set: l, entry: entry}
+	return &stsLDAPLoginReservation{limiter: l, entry: entry}
 }
 
-func (l *stsLDAPLoginKeyLimiterSet) cleanup(now time.Time) {
-	for key, entry := range l.entries {
-		if entry.inFlight == 0 && now.Sub(entry.lastSeen) > l.ttl {
-			delete(l.entries, key)
-		}
-	}
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) getOrCreateLocked(now time.Time, key string) *stsLDAPLoginKeyLimiter {
-	entry, ok := l.entries[key]
-	if !ok {
-		entry = &stsLDAPLoginKeyLimiter{
-			tokens:     float64(l.burst),
-			lastRefill: now,
-			lastSeen:   now,
-		}
-		l.entries[key] = entry
-	}
-	return entry
-}
-
-func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLoginKeyLimiter) {
+func (l *stsLDAPLoginRateLimiter) refillLocked(now time.Time, entry *stsLDAPLoginBucket) {
 	if entry.lastRefill.IsZero() {
 		entry.lastRefill = now
 	}
-
 	lastRefill := entry.lastRefill
 	if now.Before(lastRefill) {
 		lastRefill = now
@@ -426,7 +412,6 @@ func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLo
 		entry.tokens = l.maxTokensLocked(entry)
 		return
 	}
-
 	entry.tokens += float64(now.Sub(lastRefill)) / float64(l.refillEvery)
 	if maxTokens := l.maxTokensLocked(entry); entry.tokens > maxTokens {
 		entry.tokens = maxTokens
@@ -434,112 +419,96 @@ func (l *stsLDAPLoginKeyLimiterSet) refillLocked(now time.Time, entry *stsLDAPLo
 	entry.lastRefill = now
 }
 
-func (l *stsLDAPLoginKeyLimiterSet) maxTokensLocked(entry *stsLDAPLoginKeyLimiter) float64 {
-	maxTokens := l.burst - entry.inFlight
-	if maxTokens < 0 {
-		return 0
+func (l *stsLDAPLoginRateLimiter) maxTokensLocked(entry *stsLDAPLoginBucket) float64 {
+	if maxTokens := l.burst - entry.inFlight; maxTokens > 0 {
+		return float64(maxTokens)
 	}
-	return float64(maxTokens)
+	return 0
 }
 
-func (r *stsLDAPLoginKeyReservation) CommitAt(now time.Time) {
-	r.finalize(now, false)
-}
+func (r *stsLDAPLoginReservation) Commit() { r.finalize(UTCNow(), false) }
+func (r *stsLDAPLoginReservation) Cancel() { r.finalize(UTCNow(), true) }
 
-func (r *stsLDAPLoginKeyReservation) CancelAt(now time.Time) {
-	r.finalize(now, true)
-}
-
-func (r *stsLDAPLoginKeyReservation) finalize(now time.Time, refund bool) {
-	if r == nil {
+func (r *stsLDAPLoginReservation) finalize(now time.Time, refund bool) {
+	if r == nil || r.limiter == nil {
 		return
 	}
-
-	r.set.mu.Lock()
-	defer r.set.mu.Unlock()
+	r.limiter.mu.Lock()
+	defer r.limiter.mu.Unlock()
 
 	if r.finalized {
 		return
 	}
-
-	r.set.refillLocked(now, r.entry)
+	r.limiter.refillLocked(now, r.entry)
 	r.entry.lastSeen = now
 	if r.entry.inFlight > 0 {
 		r.entry.inFlight--
 	}
 	if refund {
 		r.entry.tokens++
-		if maxTokens := r.set.maxTokensLocked(r.entry); r.entry.tokens > maxTokens {
+		if maxTokens := r.limiter.maxTokensLocked(r.entry); r.entry.tokens > maxTokens {
 			r.entry.tokens = maxTokens
 		}
 	}
-
 	r.finalized = true
 }
 
+const consoleLDAPLoginHeader = "X-Silo-Console-Ldap-Login"
+
+type consoleLDAPSourceKey struct{}
+
+// pendingConsoleLDAPLogins associates one local round trip with the browser
+// address resolved by Console. No long-lived key is sent to the endpoint.
+var pendingConsoleLDAPLogins sync.Map // random ID -> canonical IP
+
+func beginConsoleLDAPLogin(clientIP string, header http.Header) func() {
+	id := rand.Text()
+	pendingConsoleLDAPLogins.Store(id, clientIP)
+	header.Set(consoleLDAPLoginHeader, id)
+	return func() { pendingConsoleLDAPLogins.Delete(id) }
+}
+
+func consoleLDAPLoginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == SlashSeparator {
+			ids := r.Header.Values(consoleLDAPLoginHeader)
+			r.Header.Del(consoleLDAPLoginHeader)
+			if len(ids) == 1 && globalBrowserEnabled && net.ParseIP(handlers.CanonicalSourceIP(r.RemoteAddr)).IsLoopback() {
+				if ip, ok := pendingConsoleLDAPLogins.LoadAndDelete(ids[0]); ok {
+					r = r.WithContext(context.WithValue(r.Context(), consoleLDAPSourceKey{}, ip))
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func getSTSLDAPLoginSourceIP(r *http.Request) string {
-	peerIP := getSTSLDAPLoginCanonicalIP(r.RemoteAddr)
+	peerIP := handlers.CanonicalSourceIP(r.RemoteAddr)
 	sourceIP := peerIP
 	if sourceIP == "" {
-		sourceIP = getSTSLDAPLoginPeerAddr(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			sourceIP = host
+		} else {
+			sourceIP = r.RemoteAddr
+		}
 	}
-	if peerIP != "" && globalIAMSys != nil && globalIAMSys.LDAPConfig.IsSTSTrustedProxy(peerIP) {
-		if forwardedIP := getSTSLDAPTrustedProxySourceIP(r); forwardedIP != "" {
+	if peerIP == "" || globalIAMSys == nil {
+		return sourceIP
+	}
+	if globalIAMSys.LDAPConfig.IsSTSTrustedProxy(peerIP) {
+		// Prefer X-Real-IP verbatim over right-to-left X-Forwarded-For; ignore RFC 7239 Forwarded.
+		if forwardedIP := handlers.ResolveTrustedProxyIP(r, globalIAMSys.LDAPConfig.IsSTSTrustedProxy, true, true, false); forwardedIP != "" {
 			return forwardedIP
+		}
+	} else if ip, ok := r.Context().Value(consoleLDAPSourceKey{}).(string); ok && ip != "" {
+		// Console supplies one canonical IP in process. As with a single
+		// forwarded hop, fall back to the peer if it names a trusted proxy.
+		if !globalIAMSys.LDAPConfig.IsSTSTrustedProxy(ip) {
+			return ip
 		}
 	}
 	return sourceIP
-}
-
-// getSTSLDAPTrustedProxySourceIP resolves the client IP for a request whose peer
-// is an allow-listed trusted proxy. A single clean X-Real-IP is preferred; for
-// X-Forwarded-For we walk the chain right-to-left and skip trusted-proxy hops,
-// returning the first untrusted address. The XFF result ignores any client-
-// supplied (left-most) value unless the entire chain to its right is trusted,
-// which an external client cannot forge.
-//
-// X-Real-IP, unlike XFF, is a single value with no chain, so it cannot be
-// validated against the allowlist: it is trusted verbatim. The deployment
-// contract is therefore that the trusted proxy MUST overwrite (not pass through)
-// any client-supplied X-Real-IP; otherwise an attacker can vary it per request
-// to evade per-source throttling. This is the standard reverse-proxy real-IP
-// contract; reordering to prefer XFF would not remove the dependency, only move
-// it (an X-Real-IP-only proxy would then be evaded via an injected XFF header).
-//
-// The RFC 7239 Forwarded header is intentionally not honored here; such
-// deployments fall back to the safe peer-address bucket.
-func getSTSLDAPTrustedProxySourceIP(r *http.Request) string {
-	if realIP := getSTSLDAPLoginCanonicalIP(r.Header.Get("X-Real-IP")); realIP != "" {
-		return realIP
-	}
-
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(forwarded) - 1; i >= 0; i-- {
-		ip := getSTSLDAPLoginCanonicalIP(forwarded[i])
-		if ip == "" || globalIAMSys.LDAPConfig.IsSTSTrustedProxy(ip) {
-			continue
-		}
-		return ip
-	}
-	return ""
-}
-
-func getSTSLDAPLoginPeerAddr(remoteAddr string) string {
-	sourceIP, _, err := net.SplitHostPort(remoteAddr)
-	if err == nil {
-		return sourceIP
-	}
-	return remoteAddr
-}
-
-func getSTSLDAPLoginCanonicalIP(addr string) string {
-	addr = strings.TrimSpace(getSTSLDAPLoginPeerAddr(addr))
-	addr = strings.TrimPrefix(addr, "[")
-	addr = strings.TrimSuffix(addr, "]")
-	if ip := net.ParseIP(addr); ip != nil {
-		return ip.String()
-	}
-	return ""
 }
 
 // reserveSTSLDAPLogin acquires an immediate token from the per-source limiter
@@ -634,10 +603,13 @@ func (sts *stsAPIHandlers) AssumeRole(w http.ResponseWriter, r *http.Request) {
 		claims[tokenRevokeTypeClaim] = tokenRevokeType
 	}
 
-	// Validate that user.AccessKey's policies can be retrieved - it may not
-	// be in case the user is disabled.
-	if _, err = globalIAMSys.PolicyDBGet(user.AccessKey, user.Groups...); err != nil {
+	policies, err := globalIAMSys.PolicyDBGet(user.AccessKey, user.Groups...)
+	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
+		return
+	}
+	if code := checkSTSAction(r, policy.AssumeRoleAction, user, user.Claims, duration, policies...); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
 		return
 	}
 
@@ -686,6 +658,23 @@ func (sts *stsAPIHandlers) AssumeRole(w http.ResponseWriter, r *http.Request) {
 
 	assumeRoleResponse.ResponseMetadata.RequestID = w.Header().Get(xhttp.AmzRequestID)
 	writeSuccessResponseXML(w, encodeResponse(assumeRoleResponse))
+}
+
+// getSSOConditionValues mirrors OpenID's expiry selection. An omitted duration
+// keeps the token's remaining lifetime. For an explicit duration, use the same
+// configured or requested interval as validation, since the credential expiry
+// is rounded down to a Unix second.
+func getSSOConditionValues(requested string, duration time.Duration) (map[string][]string, error) {
+	if requested != "" {
+		var err error
+		duration, err = openid.GetDefaultExpiration(requested)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return map[string][]string{
+		stsDurationSeconds: {strconv.FormatInt(int64(duration/time.Second), 10)},
+	}, nil
 }
 
 func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Request) {
@@ -763,7 +752,8 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Validate JWT; check clientID in claims matches the one associated with the roleArn
-	if err := globalIAMSys.OpenIDConfig.Validate(r.Context(), roleArn, token, accessToken, r.Form.Get(stsDurationSeconds), claims); err != nil {
+	durationParam := r.Form.Get(stsDurationSeconds)
+	if err := globalIAMSys.OpenIDConfig.Validate(r.Context(), roleArn, token, accessToken, durationParam, claims); err != nil {
 		switch err {
 		case openid.ErrTokenExpired:
 			switch action {
@@ -794,7 +784,12 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 		policySet, ok := policy.GetPoliciesFromClaims(claims, iamPolicyClaimNameOpenID())
 		policies := strings.Join(policySet.ToSlice(), ",")
 		if ok {
-			policyName = globalIAMSys.CurrentPolicies(policies)
+			current, err := globalIAMSys.CurrentPolicies(policies)
+			if err != nil {
+				writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
+				return
+			}
+			policyName = current
 		}
 
 		if newGlobalAuthZPluginFn() == nil {
@@ -858,15 +853,9 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 	// because there will be a policy mapping stored on drives whose
 	// filename is this parentUser: therefore, it needs to have only valid
 	// filename characters and needs to have bounded length.
-	{
-		h := sha256.New()
-		h.Write([]byte("openid:" + subFromToken + ":" + issFromToken))
-		bs := h.Sum(nil)
-		cred.ParentUser = base64.RawURLEncoding.EncodeToString(bs)
-	}
+	cred.ParentUser = openIDParentUser(subFromToken, issFromToken)
 
-	// Deny this assume role request if the policy that the user intends to bind
-	// has a sts:DurationSeconds condition, which is not satisfied as well
+	// Evaluate explicit denies against the lifetime granted to this session.
 	{
 		p := policyName
 		if p == "" {
@@ -878,7 +867,12 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 			}
 			if newGlobalAuthZPluginFn() == nil {
 				// if authZ is not set - we expect the policies to be present.
-				if globalIAMSys.CurrentPolicies(p) == "" {
+				current, err := globalIAMSys.CurrentPolicies(p)
+				if err != nil {
+					writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
+					return
+				}
+				if current == "" {
 					writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue,
 						fmt.Errorf("None of the given policies (`%s`) are defined, credentials will not be generated", p))
 					return
@@ -886,10 +880,15 @@ func (sts *stsAPIHandlers) AssumeRoleWithSSO(w http.ResponseWriter, r *http.Requ
 			}
 		}
 
+		values, err := getSSOConditionValues(durationParam, time.Until(cred.Expiration))
+		if err != nil {
+			writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
+			return
+		}
 		if !globalIAMSys.doesPolicyAllow(p, policy.Args{
 			DenyOnly:        true,
 			Action:          policy.AssumeRoleWithWebIdentityAction,
-			ConditionValues: getSTSConditionValues(r, "", cred),
+			ConditionValues: values,
 			Claims:          cred.Claims,
 		}) {
 			writeSTSErrorResponse(ctx, w, ErrSTSAccessDenied, errors.New("this user does not have enough permission"))
@@ -998,11 +997,6 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 		return
 	}
 
-	if err := claims.populateSessionPolicy(r.Form); err != nil {
-		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
-		return
-	}
-
 	if !globalIAMSys.Initialized() {
 		writeSTSErrorResponse(ctx, w, ErrSTSIAMNotInitialized, errIAMNotInitialized)
 		return
@@ -1028,6 +1022,13 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 		return
 	}
 	loginReservation.Cancel()
+
+	// As in AssumeRole, validate the session policy only after authentication.
+	if err := claims.populateSessionPolicy(r.Form); err != nil {
+		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, err)
+		return
+	}
+
 	ldapUserDN := lookupResult.NormDN
 	ldapActualUserDN := lookupResult.ActualDN
 
@@ -1053,7 +1054,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
 	claims[ldapUser] = ldapUserDN
 	claims[ldapActualUser] = ldapActualUserDN
-	claims[ldapUserN] = ldapUsername
+	claims[ldapUserN] = lookupResult.Username
 	// Add lookup up LDAP attributes as claims.
 	for attrib, value := range lookupResult.Attributes {
 		claims[ldapAttribPrefix+attrib] = value
@@ -1082,6 +1083,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	// Set this value to LDAP groups, LDAP user can be part
 	// of large number of groups
 	cred.Groups = groupDistNames
+
+	if code := checkSTSAction(r, policy.AssumeRoleLDAPIdentityAction, cred, claims, expiryDur, ldapPolicies...); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
 
 	// Set the newly generated credentials, policyName is empty on purpose
 	// LDAP policies are applied automatically using their ldapUser, ldapGroups
@@ -1136,26 +1142,18 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 		return
 	}
 
-	// We have to establish a TLS connection and the
-	// client must provide exactly one client certificate.
-	// Otherwise, we don't have a certificate to verify or
-	// the policy lookup would ambiguous.
 	if r.TLS == nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInsecureConnection, errors.New("No TLS connection attempt"))
 		return
 	}
 
-	// A client may send a certificate chain such that we end up
-	// with multiple peer certificates. However, we can only accept
-	// a single client certificate. Otherwise, the certificate to
-	// policy mapping would be ambiguous.
-	// However, we can filter all CA certificates and only check
-	// whether they client has sent exactly one (non-CA) leaf certificate.
+	// Count leaves and collect intermediate CAs without modifying the
+	// connection's peer chain, which is shared across requests.
 	const MaxIntermediateCAs = 10
 	var (
-		peerCertificates = make([]*x509.Certificate, 0, len(r.TLS.PeerCertificates))
 		intermediates    *x509.CertPool
 		numIntermediates int
+		numLeaves        int
 	)
 	for _, cert := range r.TLS.PeerCertificates {
 		if cert.IsCA {
@@ -1169,23 +1167,26 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 			}
 			intermediates.AddCert(cert)
 		} else {
-			peerCertificates = append(peerCertificates, cert)
+			numLeaves++
 		}
 	}
-	r.TLS.PeerCertificates = peerCertificates
 
-	// Now, we have to check that the client has provided exactly one leaf
-	// certificate that we can map to a policy.
-	if len(r.TLS.PeerCertificates) == 0 {
+	if numLeaves == 0 {
 		writeSTSErrorResponse(ctx, w, ErrSTSMissingParameter, errors.New("No client certificate provided"))
 		return
 	}
-	if len(r.TLS.PeerCertificates) > 1 {
+	if numLeaves > 1 {
 		writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue, errors.New("More than one client certificate provided"))
 		return
 	}
 
+	// TLS proves possession of the key for the first certificate only.
+	// That certificate must be the single leaf we map to a policy.
 	certificate := r.TLS.PeerCertificates[0]
+	if certificate.IsCA {
+		writeSTSErrorResponse(ctx, w, ErrSTSInvalidClientCertificate, errors.New("client certificate must be first in the TLS chain"))
+		return
+	}
 	if !globalIAMSys.STSTLSConfig.InsecureSkipVerify { // Verify whether the client certificate has been issued by a trusted CA.
 		_, err := certificate.Verify(x509.VerifyOptions{
 			KeyUsages: []x509.ExtKeyUsage{
@@ -1276,6 +1277,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithCertificate(w http.ResponseWriter, r *h
 
 	tmpCredentials.ParentUser = parentUser
 	policyName := certificate.Subject.CommonName
+	if code := checkSTSAction(r, policy.AssumeRoleWithClientCertificateAction, tmpCredentials, claims, expiry, policyName); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
+
 	updatedAt, err := globalIAMSys.SetTempUser(ctx, tmpCredentials.AccessKey, tmpCredentials, policyName)
 	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
@@ -1363,7 +1369,12 @@ func (sts *stsAPIHandlers) AssumeRoleWithCustomToken(w http.ResponseWriter, r *h
 	}
 
 	if newGlobalAuthZPluginFn() == nil { // if authZ is not set - we expect the policyname to be present.
-		if globalIAMSys.CurrentPolicies(policyName) == "" {
+		current, err := globalIAMSys.CurrentPolicies(policyName)
+		if err != nil {
+			writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)
+			return
+		}
+		if current == "" {
 			writeSTSErrorResponse(ctx, w, ErrSTSInvalidParameterValue,
 				fmt.Errorf("None of the given policies (`%s`) are defined, credentials will not be generated", policyName))
 			return
@@ -1398,7 +1409,8 @@ func (sts *stsAPIHandlers) AssumeRoleWithCustomToken(w http.ResponseWriter, r *h
 	parentUser := "custom" + getKeySeparator() + res.Success.User
 
 	// metadata map
-	claims[expClaim] = UTCNow().Add(time.Duration(expiry) * time.Second).Unix()
+	duration := time.Duration(expiry) * time.Second
+	claims[expClaim] = UTCNow().Add(duration).Unix()
 	claims[subClaim] = parentUser
 	claims[roleArnClaim] = roleArn.String()
 	claims[parentClaim] = parentUser
@@ -1426,6 +1438,11 @@ func (sts *stsAPIHandlers) AssumeRoleWithCustomToken(w http.ResponseWriter, r *h
 	}
 
 	tmpCredentials.ParentUser = parentUser
+	if code := checkSTSAction(r, policy.AssumeRoleWithCustomTokenAction, tmpCredentials, claims, duration, policyName); code != ErrSTSNone {
+		writeSTSErrorResponse(ctx, w, code, nil)
+		return
+	}
+
 	updatedAt, err := globalIAMSys.SetTempUser(ctx, tmpCredentials.AccessKey, tmpCredentials, "")
 	if err != nil {
 		writeSTSErrorResponse(ctx, w, ErrSTSInternalError, err)

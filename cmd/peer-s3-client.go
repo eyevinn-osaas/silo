@@ -137,12 +137,10 @@ func (sys *S3PeerSys) HealBucket(ctx context.Context, bucket string, opts madmin
 		poolErrs = append(poolErrs, reduceWriteQuorumErrs(ctx, perPoolErrs, bucketOpIgnoredErrs, quorum))
 	}
 
-	if !opts.Recreate {
-		// when there is no force recreate look for pool
-		// errors to recreate the bucket on all pools.
-		opts.Remove = isAllBucketsNotFound(poolErrs)
-		opts.Recreate = !opts.Remove
-	}
+	// An explicit recreate takes precedence. Otherwise, remove only
+	// when every pool reports the bucket missing.
+	opts.Remove = !opts.Recreate && isAllBucketsNotFound(poolErrs)
+	opts.Recreate = !opts.Remove
 
 	g = errgroup.WithNErrs(len(sys.peerClients))
 	healBucketResults := make([]madmin.HealResultItem, len(sys.peerClients))
@@ -354,16 +352,23 @@ func (client *remotePeerS3Client) HealBucket(ctx context.Context, bucket string,
 		return madmin.HealResultItem{}, nil
 	}
 
-	mss := grid.NewMSSWith(map[string]string{
-		peerS3Bucket:        bucket,
-		peerS3BucketDeleted: strconv.FormatBool(opts.Remove),
-	})
+	mss := healBucketPeerMSS(bucket, opts)
 
 	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
 	defer cancel()
 
 	resp, err := healBucketRPC.Call(ctx, conn, mss)
 	return resp.ValueOrZero(), toStorageErr(err)
+}
+
+// healBucketPeerMSS encodes the bucket heal options a peer applies to its
+// local drives. Peers that predate the dry-run key ignore it.
+func healBucketPeerMSS(bucket string, opts madmin.HealOpts) *grid.MSS {
+	return grid.NewMSSWith(map[string]string{
+		peerS3Bucket:        bucket,
+		peerS3BucketDeleted: strconv.FormatBool(opts.Remove),
+		peerS3BucketDryRun:  strconv.FormatBool(opts.DryRun),
+	})
 }
 
 // GetBucketInfo returns bucket stat info from a peer
@@ -424,7 +429,7 @@ func (sys *S3PeerSys) MakeBucket(ctx context.Context, bucket string, opts MakeBu
 func (client *remotePeerS3Client) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
 	conn := client.gridConn()
 	if conn == nil {
-		return nil
+		return errPeerOffline
 	}
 
 	mss := grid.NewMSSWith(map[string]string{

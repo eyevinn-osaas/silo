@@ -965,7 +965,6 @@ func (c *Connection) readStream(ctx context.Context, conn net.Conn, cancel conte
 		OnIntermediate:  controlHandler,
 	}
 	readDataInto := func(dst []byte, s ws.State, want ws.OpCode) ([]byte, error) {
-		dst = dst[:0]
 		for {
 			hdr, err := wsReader.NextFrame()
 			if err != nil {
@@ -983,13 +982,11 @@ func (c *Connection) readStream(ctx context.Context, conn net.Conn, cancel conte
 				}
 				continue
 			}
-			if int64(cap(dst)) < hdr.Length+1 {
-				dst = make([]byte, 0, hdr.Length+hdr.Length>>3)
-			}
+			dst = frameReadBuffer(dst, hdr.Length)
 			if !hdr.Fin {
 				hdr.Length = -1
 			}
-			return readAllInto(dst[:0], &wsReader, hdr.Length)
+			return readAllInto(dst, &wsReader, hdr.Length)
 		}
 	}
 
@@ -1609,7 +1606,16 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 	if debugPrint {
 		fmt.Printf("%s Got mux msg: %v\n", c.Local, m)
 	}
-	v, ok := c.outgoing.Load(m.MuxID)
+	// Take ownership of terminal frames before waking the forwarder.
+	// Its deferred deleteMux must not race us to close the same client
+	// and cancel an otherwise successful stream.
+	var v *muxClient
+	var ok bool
+	if m.Flags&(FlagEOF|FlagPayloadIsErr) != 0 {
+		v, ok = c.outgoing.LoadAndDelete(m.MuxID)
+	} else {
+		v, ok = c.outgoing.Load(m.MuxID)
+	}
 	if !ok {
 		if m.Flags&FlagEOF == 0 {
 			gridLogIf(ctx, c.queueMsg(message{Op: OpDisconnectClientMux, MuxID: m.MuxID}, nil))
@@ -1627,7 +1633,6 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 		}
 		PutByteBuffer(m.Payload)
 		v.close()
-		c.outgoing.Delete(m.MuxID)
 		return
 	}
 	// Return payload.
@@ -1644,10 +1649,6 @@ func (c *Connection) handleMuxServerMsg(ctx context.Context, m message) {
 		v.respMu.Lock()
 		v.closeLocked()
 		v.respMu.Unlock()
-		if debugReqs {
-			fmt.Println(m.MuxID, c.String(), "handleMuxServerMsg: DELETING MUX")
-		}
-		c.outgoing.Delete(m.MuxID)
 	}
 }
 

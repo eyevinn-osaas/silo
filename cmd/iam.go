@@ -27,6 +27,7 @@ import (
 	"maps"
 	"math/rand"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,12 +46,14 @@ import (
 	xtls "github.com/minio/minio/internal/config/identity/tls"
 	"github.com/minio/minio/internal/config/policy/opa"
 	polplugin "github.com/minio/minio/internal/config/policy/plugin"
+	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/jwt"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/pgsty/silo-pkg/v3/ldap"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/puzpuzpuz/xsync/v3"
 	etcd "go.etcd.io/etcd/client/v3"
 	"golang.org/x/sync/singleflight"
 )
@@ -94,7 +97,7 @@ type IAMSys struct {
 
 	sync.Mutex
 
-	iamRefreshInterval time.Duration
+	workers sync.WaitGroup
 
 	LDAPConfig   xldap.Config  // only valid if usersSysType is LDAPUsers
 	OpenIDConfig openid.Config // only valid if OpenID is configured
@@ -177,6 +180,9 @@ func (sys *IAMSys) LoadServiceAccount(ctx context.Context, accessKey string) err
 		return errServerNotInitialized
 	}
 
+	if accessKey == siteReplicatorSvcAcc {
+		defer globalSiteReplicatorCred.Set("")
+	}
 	return sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
 }
 
@@ -229,11 +235,10 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	atomic.StoreUint64(&sys.LastRefreshTimeUnixNano, uint64(loadStartTime.Add(loadDuration).UnixNano()))
 	atomic.AddUint64(&sys.TotalRefreshSuccesses, 1)
 
-	if !globalSiteReplicatorCred.IsValid() {
-		sa, _, err := sys.getServiceAccount(ctx, siteReplicatorSvcAcc)
-		if err == nil {
-			globalSiteReplicatorCred.Set(sa.Credentials.SecretKey)
-		}
+	// A full refresh also recovers from missed account notifications.
+	// The next signing operation loads the current value from storage.
+	if sys == globalIAMSys {
+		globalSiteReplicatorCred.Set("")
 	}
 
 	if firstTime {
@@ -251,16 +256,45 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	return nil
 }
 
+// lookupAuthZPluginConfig returns false when IAM must retry initialization.
+// Only a successful lookup with no plugin URL selects the legacy OPA config.
+func lookupAuthZPluginConfig(ctx context.Context, s config.Config) (polplugin.Args, bool) {
+	cfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
+		return polplugin.Args{}, false
+	}
+	if cfg.URL != nil {
+		return cfg, true
+	}
+
+	opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default], NewHTTPTransport(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
+		return polplugin.Args{}, false
+	}
+	return polplugin.Args{
+		URL:         opaCfg.URL,
+		AuthToken:   opaCfg.AuthToken,
+		Transport:   opaCfg.Transport,
+		CloseRespFn: opaCfg.CloseRespFn,
+	}, true
+}
+
 // Init - initializes config system by reading entries from config/iam
 func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client, iamRefreshInterval time.Duration) {
+	if sys.loadInitialConfig(ctx, objAPI, etcdClient) {
+		sys.workers.Go(func() { sys.periodicRoutines(ctx, iamRefreshInterval) })
+	}
+}
+
+// loadInitialConfig initializes the store and cache without starting workers.
+// Only the owner of the backing store should start the periodic refresh.
+func (sys *IAMSys) loadInitialConfig(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client) bool {
 	bootstrapTraceMsg("IAM initialization started")
 	globalServerConfigMu.RLock()
 	s := globalServerConfig
 	globalServerConfigMu.RUnlock()
-
-	sys.Lock()
-	sys.iamRefreshInterval = iamRefreshInterval
-	sys.Unlock()
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
@@ -324,27 +358,9 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		}
 
 		if !authZInit {
-			authZPluginCfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
-			if err != nil {
-				iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
-			} else {
-				authZInit = true
-			}
-			if authZPluginCfg.URL == nil {
-				opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default],
-					NewHTTPTransport(), xhttp.DrainBody)
-				if err != nil {
-					iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
-				} else {
-					authZPluginCfg.URL = opaCfg.URL
-					authZPluginCfg.AuthToken = opaCfg.AuthToken
-					authZPluginCfg.Transport = opaCfg.Transport
-					authZPluginCfg.CloseRespFn = opaCfg.CloseRespFn
-					authZInit = true
-				}
-			}
-			if authZInit {
+			if authZPluginCfg, ok := lookupAuthZPluginConfig(ctx, s); ok {
 				setGlobalAuthZPlugin(polplugin.New(authZPluginCfg))
+				authZInit = true
 			}
 		}
 
@@ -404,7 +420,7 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 				continue
 			}
 			iamLogIf(ctx, fmt.Errorf("IAM sub-system is partially initialized, unable to write the IAM format: %w", err), logger.WarningKind)
-			return
+			return false
 		}
 
 		break
@@ -430,10 +446,8 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		break
 	}
 
-	refreshInterval := sys.iamRefreshInterval
-	go sys.periodicRoutines(ctx, refreshInterval)
-
 	bootstrapTraceMsg("finishing IAM loading")
+	return true
 }
 
 const maxDurationSecondsForLog = 5
@@ -442,7 +456,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 	// Watch for IAM config changes for iamStorageWatcher.
 	watcher, isWatcher := sys.store.IAMStorageAPI.(iamStorageWatcher)
 	if isWatcher {
-		go func() {
+		sys.workers.Go(func() {
 			ch := watcher.watch(ctx, iamConfigPrefix)
 			for event := range ch {
 				if err := sys.loadWatchedEvent(ctx, event); err != nil {
@@ -450,7 +464,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 					iamLogIf(ctx, fmt.Errorf("Failure in loading watch event: %v", err), logger.WarningKind)
 				}
 			}
-		}()
+		})
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -556,7 +570,7 @@ func (sys *IAMSys) loadWatchedEvent(ctx context.Context, event iamWatchEvent) (e
 		err = sys.store.UserNotificationHandler(ctx, accessKey, stsUser)
 	case svcPrefix:
 		accessKey := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigServiceAccountsPrefix))
-		err = sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
+		err = sys.LoadServiceAccount(ctx, accessKey)
 	case groupsPrefix:
 		group := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigGroupsPrefix))
 		err = sys.store.GroupNotificationHandler(ctx, group)
@@ -717,7 +731,14 @@ func (sys *IAMSys) RevokeTokens(ctx context.Context, accessKey, tokenRevokeType 
 		return errServerNotInitialized
 	}
 
-	return sys.store.RevokeTokens(ctx, accessKey, tokenRevokeType)
+	keys, err := sys.store.RevokeTokens(ctx, accessKey, tokenRevokeType)
+	// Publish every committed tombstone even if another token failed to save.
+	for _, key := range keys {
+		sys.notifyForUser(ctx, key, true)
+		// Offline peers recover this same record through IAM deletion healing.
+		iamLogIf(ctx, globalSiteReplicationSys.IAMChangeHook(ctx, madmin.SRIAMItem{Type: iamSTSDeleteType, Name: key}))
+	}
+	return err
 }
 
 // DeleteUser - delete user (only for long-term users not STS users).
@@ -756,13 +777,13 @@ func (sys *IAMSys) DeleteUser(ctx context.Context, accessKey string, notifyPeers
 // CurrentPolicies - returns comma separated policy string, from
 // an input policy after validating if there are any current
 // policies which exist on MinIO corresponding to the input.
-func (sys *IAMSys) CurrentPolicies(policyName string) string {
+func (sys *IAMSys) CurrentPolicies(policyName string) (string, error) {
 	if !sys.Initialized() {
-		return ""
+		return "", errServerNotInitialized
 	}
 
-	policies, _ := sys.store.MergePolicies(policyName)
-	return policies
+	policies, _, err := sys.store.MergePolicies(policyName)
+	return policies, err
 }
 
 func (sys *IAMSys) notifyForUser(ctx context.Context, accessKey string, isTemp bool) {
@@ -1080,15 +1101,51 @@ func (sys *IAMSys) notifyForServiceAccount(ctx context.Context, accessKey string
 }
 
 type newServiceAccountOpts struct {
-	sessionPolicy              *policy.Policy
-	accessKey                  string
-	secretKey                  string
-	status                     string // Used by replication snapshots; local creates default to enabled.
-	name, description          string
-	expiration                 *time.Time
-	allowSiteReplicatorAccount bool // allow creating internal service account for site-replication.
+	issuer                      *auth.Credentials // Authenticated caller for admin requests, nil for internal creates.
+	sessionPolicy               *policy.Policy
+	accessKey                   string
+	secretKey                   string
+	status                      string // Used by replication snapshots; local creates default to enabled.
+	name, description           string
+	expiration                  *time.Time
+	allowSiteReplicatorAccount  bool // allow creating internal service account for site-replication.
+	preserveEmptyEmbeddedPolicy bool // preserve historical deny-all empty embedded policies on snapshot import/replication.
 
 	claims map[string]any
+}
+
+func svcAcctClaimsHaveEmbeddedPolicy(claims map[string]any) bool {
+	if claims == nil {
+		return false
+	}
+	pt, _ := claims[iamPolicyClaimNameSA()].(string)
+	return pt == embeddedPolicyType
+}
+
+// marshalServiceAccountPolicy validates a supplied policy and normalizes its
+// version without changing the caller's policy. An empty policy means inheritance.
+func marshalServiceAccountPolicy(sp *policy.Policy) ([]byte, error) {
+	if sp == nil {
+		return nil, nil
+	}
+	p := *sp
+	if p.Version == "" {
+		p.Version = policy.DefaultVersion
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	if p.IsEmpty() {
+		return nil, nil
+	}
+	buf, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) > maxSVCSessionPolicySize {
+		return nil, errSessionPolicyTooLarge
+	}
+	return buf, nil
 }
 
 // NewServiceAccount - create a new service account
@@ -1108,19 +1165,9 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		return auth.Credentials{}, time.Time{}, auth.ErrNoAccessKeyWithSecretKey
 	}
 
-	var policyBuf []byte
-	if opts.sessionPolicy != nil {
-		err := opts.sessionPolicy.Validate()
-		if err != nil {
-			return auth.Credentials{}, time.Time{}, err
-		}
-		policyBuf, err = json.Marshal(opts.sessionPolicy)
-		if err != nil {
-			return auth.Credentials{}, time.Time{}, err
-		}
-		if len(policyBuf) > maxSVCSessionPolicySize {
-			return auth.Credentials{}, time.Time{}, errSessionPolicyTooLarge
-		}
+	policyBuf, err := marshalServiceAccountPolicy(opts.sessionPolicy)
+	if err != nil {
+		return auth.Credentials{}, time.Time{}, err
 	}
 
 	// found newly requested service account, to be same as
@@ -1134,15 +1181,45 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 	m := make(map[string]any)
 	m[parentClaim] = parentUser
 
-	if len(policyBuf) > 0 {
+	switch {
+	case len(policyBuf) > 0:
 		m[policy.SessionPolicyName] = base64.StdEncoding.EncodeToString(policyBuf)
 		m[iamPolicyClaimNameSA()] = embeddedPolicyType
-	} else {
+	case opts.preserveEmptyEmbeddedPolicy:
+		switch {
+		case opts.sessionPolicy != nil:
+			p := *opts.sessionPolicy
+			if p.Version == "" {
+				p.Version = policy.DefaultVersion
+			}
+			buf, merr := json.Marshal(p)
+			if merr != nil {
+				return auth.Credentials{}, time.Time{}, merr
+			}
+			m[policy.SessionPolicyName] = base64.StdEncoding.EncodeToString(buf)
+			m[iamPolicyClaimNameSA()] = embeddedPolicyType
+		default:
+			if raw, ok := opts.claims[policy.SessionPolicyName].(string); ok && raw != "" {
+				m[policy.SessionPolicyName] = raw
+				m[iamPolicyClaimNameSA()] = embeddedPolicyType
+			} else {
+				m[iamPolicyClaimNameSA()] = inheritedPolicyType
+			}
+		}
+	default:
 		m[iamPolicyClaimNameSA()] = inheritedPolicyType
 	}
 
 	// Add all the necessary claims for the service account.
 	for k, v := range opts.claims {
+		// Older snapshots may carry this cache-only, decoded policy claim.
+		if k == sessionPolicyNameExtracted {
+			continue
+		}
+		// An explicit policy, including an empty one, owns this claim.
+		if k == policy.SessionPolicyName && opts.sessionPolicy != nil {
+			continue
+		}
 		_, ok := m[k]
 		if !ok {
 			m[k] = v
@@ -1154,8 +1231,13 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		}
 	}
 
+	// Recheck the caller after reading the parent's revocation boundary,
+	// before signing a new credential with that boundary.
+	if opts.issuer != nil && !sys.isCredentialCurrent(ctx, *opts.issuer) {
+		return auth.Credentials{}, time.Time{}, errAuthentication
+	}
+
 	var accessKey, secretKey string
-	var err error
 	if len(opts.accessKey) > 0 || len(opts.secretKey) > 0 {
 		accessKey, secretKey = opts.accessKey, opts.secretKey
 	} else {
@@ -1189,6 +1271,17 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		cred.Expiration = expirationInUTC
 	}
 
+	if opts.allowSiteReplicatorAccount && accessKey == siteReplicatorSvcAcc {
+		// When recovering a missing account on an enabled site, the normal
+		// pre-commit claim loader would try to read this very key from disk.
+		// Verify the token we just created without publishing the key early.
+		claims, err := auth.ExtractClaims(cred.SessionToken, cred.SecretKey)
+		if err != nil {
+			return auth.Credentials{}, time.Time{}, err
+		}
+		cred.Claims = claims.Map()
+	}
+
 	updatedAt, err := sys.store.AddServiceAccount(ctx, cred)
 	if err != nil {
 		return auth.Credentials{}, time.Time{}, err
@@ -1204,6 +1297,9 @@ type updateServiceAccountOpts struct {
 	status            string
 	name, description string
 	expiration        *time.Time
+	// parentUser, when set, is the parent the caller was authorized for; an
+	// account stored under another parent is refused as absent.
+	parentUser string
 }
 
 // UpdateServiceAccount - edit a service account
@@ -1301,22 +1397,65 @@ func (sys *IAMSys) getServiceAccount(ctx context.Context, accessKey string) (Use
 		return UserIdentity{}, nil, errNoSuchServiceAccount
 	}
 
-	var embeddedPolicy *policy.Policy
+	embeddedPolicy, err := embeddedServiceAccountPolicy(jwtClaims)
+	if err != nil {
+		return UserIdentity{}, nil, err
+	}
+	return sa, embeddedPolicy, nil
+}
 
+// embeddedServiceAccountPolicy returns the policy embedded in the token of a
+// service account, or nil when the account has the policies of its parent.
+func embeddedServiceAccountPolicy(jwtClaims *jwt.MapClaims) (*policy.Policy, error) {
 	pt, ptok := jwtClaims.Lookup(iamPolicyClaimNameSA())
 	sp, spok := jwtClaims.Lookup(policy.SessionPolicyName)
-	if ptok && spok && pt == embeddedPolicyType {
-		policyBytes, err := base64.StdEncoding.DecodeString(sp)
-		if err != nil {
-			return UserIdentity{}, nil, err
-		}
-		embeddedPolicy, err = policy.ParseConfig(bytes.NewReader(policyBytes))
-		if err != nil {
-			return UserIdentity{}, nil, err
+	if !ptok || !spok || pt != embeddedPolicyType {
+		return nil, nil
+	}
+	policyBytes, err := base64.StdEncoding.DecodeString(sp)
+	if err != nil {
+		return nil, err
+	}
+	return policy.ParseConfig(bytes.NewReader(policyBytes))
+}
+
+// serviceAccountSnapshot returns service account u, a record loaded from
+// storage, as the create that replication, the first sync, heal and export
+// carry. Its claims and its embedded policy are read from the token of that
+// record, so that every part of the snapshot is of one revision: a server's
+// cache may hold the account as it was before an edit made through another
+// server.
+func serviceAccountSnapshot(u UserIdentity) (madmin.SRSvcAccCreate, error) {
+	jwtClaims, err := extractJWTClaims(u)
+	if err != nil {
+		return madmin.SRSvcAccCreate{}, err
+	}
+	// Extraction adds a decoded policy for local authorization. Transport only
+	// the token's claims, so peers and imports do not sign this derived value.
+	jwtClaims.Delete(sessionPolicyNameExtracted)
+	embeddedPolicy, err := embeddedServiceAccountPolicy(jwtClaims)
+	if err != nil {
+		return madmin.SRSvcAccCreate{}, err
+	}
+	var policyJSON []byte
+	if embeddedPolicy != nil {
+		if policyJSON, err = json.Marshal(embeddedPolicy); err != nil {
+			return madmin.SRSvcAccCreate{}, err
 		}
 	}
-
-	return sa, embeddedPolicy, nil
+	cr := u.Credentials
+	return madmin.SRSvcAccCreate{
+		Parent:        cr.ParentUser,
+		AccessKey:     cr.AccessKey,
+		SecretKey:     cr.SecretKey,
+		Groups:        cr.Groups,
+		Claims:        jwtClaims.Map(),
+		SessionPolicy: policyJSON,
+		Status:        cr.Status,
+		Name:          cr.Name,
+		Description:   cr.Description,
+		Expiration:    &cr.Expiration,
+	}, nil
 }
 
 // GetTemporaryAccount - wrapper method to get information about a temporary account
@@ -1388,25 +1527,6 @@ func (sys *IAMSys) getAccountWithClaims(ctx context.Context, accessKey string) (
 	return acc, jwtClaims, nil
 }
 
-// GetClaimsForSvcAcc - gets the claims associated with the service account.
-func (sys *IAMSys) GetClaimsForSvcAcc(ctx context.Context, accessKey string) (map[string]any, error) {
-	if !sys.Initialized() {
-		return nil, errServerNotInitialized
-	}
-
-	sa, ok := sys.store.GetUser(accessKey)
-	if !ok || !sa.Credentials.IsServiceAccount() {
-		return nil, errNoSuchServiceAccount
-	}
-
-	jwtClaims, err := extractJWTClaims(sa)
-	if err != nil {
-		return nil, err
-	}
-
-	return jwtClaims.Map(), nil
-}
-
 // DeleteServiceAccount - delete a service account
 func (sys *IAMSys) DeleteServiceAccount(ctx context.Context, accessKey string, notifyPeers bool) error {
 	if !sys.Initialized() {
@@ -1418,6 +1538,12 @@ func (sys *IAMSys) DeleteServiceAccount(ctx context.Context, accessKey string, n
 		return nil
 	}
 
+	return sys.deleteStoredServiceAccount(ctx, accessKey, notifyPeers)
+}
+
+// deleteStoredServiceAccount commits the deletion and notifies sibling nodes.
+// Callers must first establish ownership of the service account.
+func (sys *IAMSys) deleteStoredServiceAccount(ctx context.Context, accessKey string, notifyPeers bool) error {
 	if err := sys.store.DeleteUser(ctx, accessKey, svcUser); err != nil {
 		return err
 	}
@@ -1486,7 +1612,7 @@ func (sys *IAMSys) SetUserSecretKey(ctx context.Context, accessKey string, secre
 // purgeExpiredCredentialsForExternalSSO - validates if local credentials are still valid
 // by checking remote IDP if the relevant users are still active and present.
 func (sys *IAMSys) purgeExpiredCredentialsForExternalSSO(ctx context.Context) {
-	parentUsersMap := sys.store.GetAllParentUsers()
+	parentUsersMap := sys.store.getOpenIDParentUsers()
 	var expiredUsers []string
 	for parentUser, puInfo := range parentUsersMap {
 		// There are multiple role ARNs for parent user only when there
@@ -1553,6 +1679,10 @@ func (sys *IAMSys) purgeExpiredCredentialsForLDAP(ctx context.Context) {
 
 // updateGroupMembershipsForLDAP - updates the list of groups associated with the credential.
 func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
+	sys.refreshLDAPGroups(ctx, sys.LDAPConfig.LookupGroupMemberships)
+}
+
+func (sys *IAMSys) refreshLDAPGroups(ctx context.Context, lookup func([]string, map[string]string) (map[string]set.StringSet, error)) {
 	// 1. Collect all LDAP users with active creds.
 	allCreds := sys.store.GetSTSAndServiceAccounts()
 	// List of unique LDAP (parent) user DNs that have active creds
@@ -1598,7 +1728,9 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				jwtClaims, err = auth.ExtractClaims(cred.SessionToken, secretKey)
+				// Match authentication for STS sessions issued before
+				// site replication changed the signing key.
+				jwtClaims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 			}
 			if err != nil {
 				// skip this cred - session token seems invalid
@@ -1626,7 +1758,7 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 	}
 
 	// 2. Query LDAP server for groups of the LDAP users collected.
-	updatedGroups, err := sys.LDAPConfig.LookupGroupMemberships(parentUserActualDNList, actualDNToLDAPUsernameMap)
+	updatedGroups, err := lookup(parentUserActualDNList, actualDNToLDAPUsernameMap)
 	if err != nil {
 		// Log and return on error - perhaps it'll work the next time.
 		iamLogIf(GlobalContext, err)
@@ -1651,8 +1783,10 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 				continue
 			}
 
-			cred.Groups = currGroups
-			if err := sys.store.UpdateUserIdentity(ctx, cred); err != nil {
+			// Only the groups change, on the credential as it is stored now:
+			// cred is a snapshot from before the lookup, and a rotation, an
+			// edit or a deletion since then must stand.
+			if _, err := sys.store.RefreshUserGroups(ctx, cred, currGroups); err != nil {
 				// Log and continue error - perhaps it'll work the next time.
 				iamLogIf(GlobalContext, err)
 			}
@@ -1688,8 +1822,6 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			continue
 		}
 
-		hasDiff := false
-
 		// For the parent value, we require that the parent exists in the LDAP
 		// server and is under a configured base DN.
 		validatedParent, isUnderBaseDN, err := sys.LDAPConfig.GetValidatedUserDN(conn, parent)
@@ -1702,10 +1834,7 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			continue
 		}
 
-		if validatedParent.NormDN != parent {
-			hasDiff = true
-		}
-
+		groupsChanged := false
 		var normalizedGroups []string
 		for _, group := range groups {
 			// For a group, we store the normalized DN even if it not under a
@@ -1721,16 +1850,12 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 			}
 
 			if validatedGroup.NormDN != group {
-				hasDiff = true
+				groupsChanged = true
 			}
 			normalizedGroups = append(normalizedGroups, validatedGroup.NormDN)
 		}
 
-		if hasDiff {
-			updatedCreateReq := createReq
-			updatedCreateReq.Parent = validatedParent.NormDN
-			updatedCreateReq.Groups = normalizedGroups
-
+		if updatedCreateReq, changed := normalizeLDAPServiceAccountReq(createReq, validatedParent.NormDN, normalizedGroups, groupsChanged); changed {
 			updatedKeysMap[ak] = updatedCreateReq
 		}
 	}
@@ -1744,6 +1869,25 @@ func (sys *IAMSys) NormalizeLDAPAccessKeypairs(ctx context.Context, accessKeyMap
 	maps.Copy(accessKeyMap, updatedKeysMap)
 
 	return skippedAccessKeys, nil
+}
+
+func normalizeLDAPServiceAccountReq(createReq madmin.SRSvcAccCreate, normParent string, normGroups []string, groupsChanged bool) (madmin.SRSvcAccCreate, bool) {
+	claimDN, _ := createReq.Claims[ldapUser].(string)
+	claimParent, _ := createReq.Claims[parentClaim].(string)
+	if !groupsChanged && createReq.Parent == normParent && claimDN == normParent && (claimParent == "" || claimParent == normParent) {
+		return createReq, false
+	}
+	updated := createReq
+	updated.Parent = normParent
+	updated.Groups = normGroups
+	claims := maps.Clone(createReq.Claims)
+	if claims == nil {
+		claims = make(map[string]any, 2)
+	}
+	claims[ldapUser] = normParent
+	claims[parentClaim] = normParent
+	updated.Claims = claims
+	return updated, true
 }
 
 func (sys *IAMSys) getStoredLDAPPolicyMappingKeys(ctx context.Context, isGroup bool) set.StringSet {
@@ -1893,6 +2037,11 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 		return newUserIdentity(globalActiveCred), true, nil
 	}
 
+	// Cached identities must meet the same name requirements as stored ones.
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return u, false, nil
+	}
+
 	loadUserCalled := false
 	select {
 	case <-sys.configLoaded:
@@ -1923,6 +2072,13 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 func (sys *IAMSys) GetUser(ctx context.Context, accessKey string) (u UserIdentity, ok bool) {
 	u, ok, _ = sys.CheckKey(ctx, accessKey)
 	return u, ok
+}
+
+// isCredentialCurrent checks that the credential used to sign the request
+// still matches the active credential for this access key.
+func (sys *IAMSys) isCredentialCurrent(ctx context.Context, cred auth.Credentials) bool {
+	u, ok := sys.GetUser(ctx, cred.AccessKey)
+	return ok && cred.Equal(u.Credentials)
 }
 
 // Notify all other MinIO peers to load group.
@@ -2230,306 +2386,342 @@ func (sys *IAMSys) PolicyDBGet(name string, groups ...string) ([]string, error) 
 	return sys.store.PolicyDBGet(name, groups...)
 }
 
+// policyConditionGroups reads the effective memberships of a local user
+// or parent from the same cache as policyDBGet. Virtual parents have no
+// regular user record and get their groups from their credentials.
+func (sys *IAMSys) policyConditionGroups(name string) []string {
+	if name == "" || name == globalActiveCred.AccessKey || !sys.Initialized() || sys.store.getUsersSysType() == LDAPUsersSysType {
+		return nil
+	}
+
+	cache := sys.store.rlock()
+	defer sys.store.runlock()
+	user, ok := cache.cachedRegularUser(name)
+	if !ok || user.Credentials.ParentUser != "" || !user.Credentials.IsValid() {
+		return nil
+	}
+	groups := cache.effectiveUserGroups(name)
+	// Disabling a group keeps its membership records for later reactivation.
+	groups = slices.DeleteFunc(groups, func(group string) bool {
+		return cache.iamGroupsMap[group].Status == statusDisabled
+	})
+	// Policy variables use the first value, so keep the order stable.
+	slices.Sort(groups)
+	return groups
+}
+
 const sessionPolicyNameExtracted = policy.SessionPolicyName + "-extracted"
 
-// IsAllowedServiceAccount - checks if the given service account is allowed to perform
-// actions. The permission of the parent user is checked first
-func (sys *IAMSys) IsAllowedServiceAccount(args policy.Args, parentUser string) bool {
-	// Verify if the parent claim matches the parentUser.
-	p, ok := args.Claims[parentClaim]
-	if ok {
-		parentInClaim, ok := p.(string)
-		if !ok {
-			// Reject malformed/malicious requests.
-			return false
-		}
-		// The parent claim in the session token should be equal
-		// to the parent detected in the backend
-		if parentInClaim != parentUser {
-			return false
-		}
-	} else {
-		// This is needed so a malicious user cannot
-		// use a leaked session key of another user
-		// to widen its privileges.
+// Ready reports whether IAM has completed its first cache load.
+func (sys *IAMSys) Ready() bool {
+	if sys == nil {
 		return false
 	}
-
-	isOwnerDerived := parentUser == globalActiveCred.AccessKey
-
-	var err error
-	var svcPolicies []string
-	roleArn := args.GetRoleArn()
-
-	switch {
-	case isOwnerDerived:
-		// All actions are allowed by default and no policy evaluation is
-		// required.
-
-	case roleArn != "":
-		arn, err := arn.Parse(roleArn)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error parsing role ARN %s: %v", roleArn, err))
-			return false
-		}
-		svcPolicies = newMappedPolicy(sys.rolesMap[arn]).toSlice()
+	sys.Lock()
+	defer sys.Unlock()
+	if sys.store == nil {
+		return false
+	}
+	select {
+	case <-sys.configLoaded:
+		return true
 	default:
-		// Check policy for parent user of service account.
-		svcPolicies, err = sys.PolicyDBGet(parentUser, args.Groups...)
-		if err != nil {
-			iamLogIf(GlobalContext, err)
-			return false
-		}
-
-		// Finally, if there is no parent policy, check if a policy claim is
-		// present.
-		if len(svcPolicies) == 0 {
-			policySet, _ := policy.GetPoliciesFromClaims(args.Claims, iamPolicyClaimNameOpenID())
-			svcPolicies = policySet.ToSlice()
-		}
-	}
-
-	// Defensive code: Do not allow any operation if no policy is found.
-	if !isOwnerDerived && len(svcPolicies) == 0 {
 		return false
 	}
+}
 
-	var combinedPolicy policy.Policy
-	// Policies were found, evaluate all of them.
-	if !isOwnerDerived {
-		availablePoliciesStr, c := sys.store.MergePolicies(strings.Join(svcPolicies, ","))
-		if availablePoliciesStr == "" {
-			return false
-		}
-		combinedPolicy = c
+func openIDParentUser(subject, issuer string) string {
+	sum := sha256.Sum256([]byte("openid:" + subject + ":" + issuer))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// External parents have no regular user record. Bind the verified claims to
+// the same virtual parent that the issuing STS handler assigned.
+func externalParentMatches(name string, claims map[string]any, system UsersSysType) bool {
+	if dn, _ := claims[ldapUser].(string); dn != "" && dn == name && system == LDAPUsersSysType {
+		return true
 	}
+	sub, _ := claims[subClaim].(string)
+	if sub == "" {
+		return false
+	}
+	issuer, _ := claims[issClaim].(string)
+	return name == openIDParentUser(sub, issuer) ||
+		name == "tls"+getKeySeparator()+sub ||
+		(name == sub && strings.HasPrefix(name, "custom"+getKeySeparator()))
+}
 
+// resolveMappedPolicyNames uses the current local parent's own mappings and
+// memberships, or the mappings and verified claims of a virtual IdP parent.
+func (sys *IAMSys) resolveMappedPolicyNames(cache *iamCache, loader iamMappingLoader, name string, derived bool, groups []string, claims map[string]any, requireClaimFallback bool) ([]string, error) {
+	if name == "" {
+		return nil, errNoSuchPolicy
+	}
+	if name == globalActiveCred.AccessKey {
+		return nil, nil
+	}
+	if derived {
+		if cache.userRevocation(name).Deleted {
+			return nil, errNoSuchPolicy
+		}
+		if parent, ok := cache.cachedRegularUser(name); ok {
+			if !parent.Credentials.IsValid() || parent.Credentials.ParentUser != "" {
+				return nil, errNoSuchPolicy
+			}
+			names, _, err := cache.policyDBGet(loader, name, false, false)
+			return names, err
+		}
+		if !externalParentMatches(name, claims, loader.getUsersSysType()) {
+			// Older virtual identities can have an explicit STS-parent mapping
+			// without provider claims. Only that mapping identifies their scope.
+			mp, ok := cache.cachedMappedPolicy(name, stsUser, false)
+			if !ok {
+				if err := loader.loadMappedPolicy(GlobalContext, name, stsUser, false, cache.iamSTSPolicyMap); err != nil {
+					return nil, err
+				}
+				mp, _ = cache.cachedMappedPolicy(name, stsUser, false)
+			}
+			return mp.toSlice(), nil
+		}
+		if roleARN := (policy.Args{Claims: claims}).GetRoleArn(); roleARN != "" {
+			parsed, err := arn.Parse(roleARN)
+			if err != nil {
+				return nil, fmt.Errorf("error parsing role ARN %s: %w", roleARN, err)
+			}
+			return newMappedPolicy(sys.rolesMap[parsed]).toSlice(), nil
+		}
+	}
+	names, _, err := cache.policyDBGet(loader, name, false, false)
+	if err != nil {
+		return nil, err
+	}
+	grpNames, err := cache.policyDBGetGroups(loader, len(names) > 0, groups...)
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, grpNames...)
+	if derived && len(names) == 0 {
+		claimed, ok := policy.GetPoliciesFromClaims(claims, iamPolicyClaimNameOpenID())
+		if requireClaimFallback && !ok {
+			return nil, errNoSuchPolicy
+		}
+		names = append(names, claimed.ToSlice()...)
+	}
+	return names, nil
+}
+
+// cacheOnlyMappingLoader prevents lazy storage reads during cache-only lookups.
+type cacheOnlyMappingLoader struct {
+	*IAMStoreSys
+	missErr error
+}
+
+func (l cacheOnlyMappingLoader) loadMappedPolicy(context.Context, string, IAMUserType, bool, *xsync.MapOf[string, MappedPolicy]) error {
+	return l.missErr
+}
+
+func (l cacheOnlyMappingLoader) loadGroup(context.Context, string, map[string]GroupInfo) error {
+	return l.missErr
+}
+
+// resolveCredentialPolicySets returns the credential's base policy set and,
+// when present, its session policy set. When cacheOnly is true no storage reads
+// are performed and uncached policies are skipped (for candidate generation).
+func (sys *IAMSys) resolveCredentialPolicySets(cred auth.Credentials, cacheOnly bool) ([][]policy.Policy, error) {
+	_, serviceClaim := cred.Claims[iamPolicyClaimNameSA()]
+	derived := cred.IsTemp() || serviceClaim
+	name := cred.AccessKey
+	if derived {
+		name = cred.ParentUser
+	}
+	var loader iamMappingLoader = sys.store
+	if cacheOnly {
+		loader = cacheOnlyMappingLoader{IAMStoreSys: sys.store, missErr: errNoSuchPolicy}
+	}
+	cache := sys.store.rlock()
+	names, err := sys.resolveMappedPolicyNames(cache, loader, name, derived, cred.Groups, cred.Claims, false)
+	if err != nil || (derived && len(names) == 0 && name != globalActiveCred.AccessKey) {
+		sys.store.runlock()
+		if errors.Is(err, errNoSuchPolicy) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	slices.Sort(names)
+	compactNames := slices.Compact(names)
+	sets := [][]policy.Policy{nil}
+	if cacheOnly {
+		for _, n := range compactNames {
+			if doc, ok := cache.iamPolicyDocsMap[n]; ok {
+				sets[0] = append(sets[0], doc.Policy)
+			}
+		}
+		sys.store.runlock()
+	} else {
+		sys.store.runlock()
+		if len(compactNames) > 0 {
+			avail, merged, merr := sys.store.MergePolicies(strings.Join(compactNames, ","))
+			if merr != nil {
+				return nil, merr
+			}
+			if avail != "" {
+				sets[0] = append(sets[0], merged)
+			}
+		}
+	}
+	if derived && (cred.IsTemp() || cred.Claims[iamPolicyClaimNameSA()] != inheritedPolicyType) {
+		if sp, has, perr := parseSessionPolicy(cred.Claims, !cred.IsTemp()); perr != nil {
+			if !cacheOnly {
+				return nil, perr
+			}
+		} else if has && sp != nil {
+			sets = append(sets, []policy.Policy{*sp})
+		}
+	}
+	return sets, nil
+}
+
+func (sys *IAMSys) resolveDerivedParentPolicy(args policy.Args, parentUser string, requireClaimFallback bool) (isOwnerDerived bool, combined policy.Policy, ok bool) {
+	if parentUser == "" {
+		return false, policy.Policy{}, false
+	}
+	if parentUser == globalActiveCred.AccessKey {
+		return true, policy.Policy{}, true
+	}
+	cache := sys.store.rlock()
+	policies, err := sys.resolveMappedPolicyNames(cache, sys.store, parentUser, true, args.Groups, args.Claims, requireClaimFallback)
+	sys.store.runlock()
+	if err != nil {
+		if !errors.Is(err, errNoSuchPolicy) {
+			iamLogIf(GlobalContext, err)
+		}
+		return false, policy.Policy{}, false
+	}
+	if len(policies) == 0 {
+		return false, policy.Policy{}, false
+	}
+	avail, c, err := sys.store.MergePolicies(strings.Join(policies, ","))
+	if err != nil {
+		iamLogIf(GlobalContext, err)
+		return false, policy.Policy{}, false
+	}
+	if avail == "" {
+		if requireClaimFallback {
+			iamLogIf(GlobalContext, fmt.Errorf("expected policy (%s) missing from the JWT claim %s, rejecting the request", policies, iamPolicyClaimNameOpenID()))
+		}
+		return false, policy.Policy{}, false
+	}
+	return false, c, true
+}
+
+// IsAllowedServiceAccount - checks if the given service account is allowed to perform
+// actions. The permission of the parent user is checked first.
+func (sys *IAMSys) IsAllowedServiceAccount(args policy.Args, parentUser string) bool {
+	parentInClaim, ok := args.Claims[parentClaim].(string)
+	if !ok || parentInClaim != parentUser {
+		return false
+	}
+	isOwnerDerived, combinedPolicy, ok := sys.resolveDerivedParentPolicy(args, parentUser, false)
+	if !ok {
+		return false
+	}
+	saPolicyClaimStr, ok := args.Claims[iamPolicyClaimNameSA()].(string)
+	if !ok {
+		return false
+	}
 	parentArgs := args
 	parentArgs.AccountName = parentUser
-
-	saPolicyClaim, ok := args.Claims[iamPolicyClaimNameSA()]
-	if !ok {
-		return false
-	}
-
-	saPolicyClaimStr, ok := saPolicyClaim.(string)
-	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return false
-	}
-
 	if saPolicyClaimStr == inheritedPolicyType {
 		return isOwnerDerived || combinedPolicy.IsAllowed(parentArgs)
 	}
-
-	// 3. If an inline session-policy is present, evaluate it.
-	hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicyForServiceAccount(args)
-	if hasSessionPolicy {
+	if hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicyForServiceAccount(args); hasSessionPolicy {
 		return isAllowedSP && (isOwnerDerived || combinedPolicy.IsAllowed(parentArgs))
 	}
-
-	// Sub policy not set. Evaluate only the parent policies.
-	return (isOwnerDerived || combinedPolicy.IsAllowed(parentArgs))
+	return isOwnerDerived || combinedPolicy.IsAllowed(parentArgs)
 }
 
 // IsAllowedSTS is meant for STS based temporary credentials,
 // which implements claims validation and verification other than
 // applying policies.
 func (sys *IAMSys) IsAllowedSTS(args policy.Args, parentUser string) bool {
-	// 1. Determine mapped policies
-
-	isOwnerDerived := parentUser == globalActiveCred.AccessKey
-	var policies []string
-	roleArn := args.GetRoleArn()
-
-	switch {
-	case isOwnerDerived:
-		// All actions are allowed by default and no policy evaluation is
-		// required.
-
-	case roleArn != "":
-		// If a roleARN is present, the role policy is applied.
-		arn, err := arn.Parse(roleArn)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error parsing role ARN %s: %v", roleArn, err))
-			return false
-		}
-		policies = newMappedPolicy(sys.rolesMap[arn]).toSlice()
-
-	default:
-		// Otherwise, inherit parent user's policy
-		var err error
-		policies, err = sys.PolicyDBGet(parentUser, args.Groups...)
-		if err != nil {
-			iamLogIf(GlobalContext, fmt.Errorf("error fetching policies on %s: %v", parentUser, err))
-			return false
-		}
-
-		// Finally, if there is no parent policy, check if a policy claim is
-		// present in the session token.
-		if len(policies) == 0 {
-			// If there is no parent policy mapping, we fall back to
-			// using policy claim from JWT.
-			policySet, ok := args.GetPolicies(iamPolicyClaimNameOpenID())
-			if !ok {
-				// When claims are set, it should have a policy claim field.
-				return false
-			}
-			policies = policySet.ToSlice()
-		}
-	}
-
-	// Defensive code: Do not allow any operation if no policy is found in the session token
-	if !isOwnerDerived && len(policies) == 0 {
+	isOwnerDerived, combinedPolicy, ok := sys.resolveDerivedParentPolicy(args, parentUser, true)
+	if !ok {
 		return false
 	}
-
-	// 2. Combine the mapped policies into a single combined policy.
-
-	var combinedPolicy policy.Policy
-	// Policies were found, evaluate all of them.
-	if !isOwnerDerived {
-		availablePoliciesStr, c := sys.store.MergePolicies(strings.Join(policies, ","))
-		if availablePoliciesStr == "" {
-			// all policies presented in the claim should exist
-			iamLogIf(GlobalContext, fmt.Errorf("expected policy (%s) missing from the JWT claim %s, rejecting the request", policies, iamPolicyClaimNameOpenID()))
-
-			return false
-		}
-		combinedPolicy = c
-	}
-
-	// 3. If an inline session-policy is present, evaluate it.
-
-	// Now check if we have a sessionPolicy.
-	hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicy(args)
-	if hasSessionPolicy {
+	if hasSessionPolicy, isAllowedSP := isAllowedBySessionPolicy(args); hasSessionPolicy {
 		return isAllowedSP && (isOwnerDerived || combinedPolicy.IsAllowed(args))
 	}
-
-	// Sub policy not set, this is most common since subPolicy
-	// is optional, use the inherited policies.
 	return isOwnerDerived || combinedPolicy.IsAllowed(args)
 }
 
-func isAllowedBySessionPolicyForServiceAccount(args policy.Args) (hasSessionPolicy bool, isAllowed bool) {
-	hasSessionPolicy = false
-	isAllowed = false
-
-	// Now check if we have a sessionPolicy.
-	spolicy, ok := args.Claims[sessionPolicyNameExtracted]
+// parseSessionPolicy extracts and parses the inline session policy claim.
+// For service accounts, an empty JSON document (`null`, `{}`, `{"Statement":null}`)
+// means "inherit parent policy" (hasSessionPolicy=false). For STS credentials,
+// a policy missing Version is rejected.
+func parseSessionPolicy(claims map[string]any, isServiceAccount bool) (*policy.Policy, bool, error) {
+	spolicy, ok := claims[sessionPolicyNameExtracted]
 	if !ok {
-		return hasSessionPolicy, isAllowed
+		return nil, false, nil
 	}
-
-	hasSessionPolicy = true
-
 	spolicyStr, ok := spolicy.(string)
 	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return hasSessionPolicy, isAllowed
+		return nil, true, errAuthentication
 	}
-
-	// Check if policy is parseable.
 	subPolicy, err := policy.ParseConfig(bytes.NewReader([]byte(spolicyStr)))
 	if err != nil {
-		// Log any error in input session policy config.
-		iamLogIf(GlobalContext, err)
-		return hasSessionPolicy, isAllowed
+		return nil, true, err
 	}
-
-	// SPECIAL CASE: For service accounts, any valid JSON is allowed as a
-	// policy, regardless of whether the number of statements is 0, this
-	// includes `null`, `{}` and `{"Statement": null}`. In fact, MinIO Console
-	// sends `null` when no policy is set and the intended behavior is that the
-	// service account should inherit parent policy. So when policy is empty in
-	// all fields we return hasSessionPolicy=false.
-	if subPolicy.Version == "" && subPolicy.Statements == nil && subPolicy.ID == "" {
-		hasSessionPolicy = false
-		return hasSessionPolicy, isAllowed
+	if isServiceAccount {
+		if subPolicy.Version == "" && subPolicy.Statements == nil && subPolicy.ID == "" {
+			return nil, false, nil
+		}
+	} else if subPolicy.Version == "" {
+		return nil, true, errAuthentication
 	}
-
-	// As the session policy exists, even if the parent is the root account, it
-	// must be restricted by it. So, we set `.IsOwner` to false here
-	// unconditionally.
-	//
-	// We also set `DenyOnly` arg to false here - this is an IMPORTANT corner
-	// case: DenyOnly is used only for allowing an account to do actions related
-	// to its own account (like create service accounts for itself, among
-	// others). However when a session policy is present, we need to validate
-	// that the action is actually allowed, rather than checking if the action
-	// is only disallowed.
-	sessionPolicyArgs := args
-	sessionPolicyArgs.IsOwner = false
-	sessionPolicyArgs.DenyOnly = false
-
-	// Sub policy is set and valid.
-	return hasSessionPolicy, subPolicy.IsAllowed(sessionPolicyArgs)
+	return subPolicy, true, nil
 }
 
-func isAllowedBySessionPolicy(args policy.Args) (hasSessionPolicy bool, isAllowed bool) {
-	hasSessionPolicy = false
-	isAllowed = false
-
-	// Now check if we have a sessionPolicy.
-	spolicy, ok := args.Claims[sessionPolicyNameExtracted]
-	if !ok {
-		return hasSessionPolicy, isAllowed
+func evalSessionPolicy(args policy.Args, isServiceAccount bool) (hasSessionPolicy bool, isAllowed bool) {
+	subPolicy, has, err := parseSessionPolicy(args.Claims, isServiceAccount)
+	if !has {
+		return false, false
 	}
-
-	hasSessionPolicy = true
-
-	spolicyStr, ok := spolicy.(string)
-	if !ok {
-		// Sub policy if set, should be a string reject
-		// malformed/malicious requests.
-		return hasSessionPolicy, isAllowed
-	}
-
-	// Check if policy is parseable.
-	subPolicy, err := policy.ParseConfig(bytes.NewReader([]byte(spolicyStr)))
 	if err != nil {
-		// Log any error in input session policy config.
-		iamLogIf(GlobalContext, err)
-		return hasSessionPolicy, isAllowed
+		if !errors.Is(err, errAuthentication) {
+			iamLogIf(GlobalContext, err)
+		}
+		return true, false
 	}
-
-	// Policy without Version string value reject it.
-	if subPolicy.Version == "" {
-		return hasSessionPolicy, isAllowed
-	}
-
-	// As the session policy exists, even if the parent is the root account, it
-	// must be restricted by it. So, we set `.IsOwner` to false here
-	// unconditionally.
-	//
-	// We also set `DenyOnly` arg to false here - this is an IMPORTANT corner
-	// case: DenyOnly is used only for allowing an account to do actions related
-	// to its own account (like create service accounts for itself, among
-	// others). However when a session policy is present, we need to validate
-	// that the action is actually allowed, rather than checking if the action
-	// is only disallowed.
 	sessionPolicyArgs := args
 	sessionPolicyArgs.IsOwner = false
 	sessionPolicyArgs.DenyOnly = false
+	return true, subPolicy.IsAllowed(sessionPolicyArgs)
+}
 
-	// Sub policy is set and valid.
-	return hasSessionPolicy, subPolicy.IsAllowed(sessionPolicyArgs)
+func isAllowedBySessionPolicyForServiceAccount(args policy.Args) (bool, bool) {
+	return evalSessionPolicy(args, true)
+}
+
+func isAllowedBySessionPolicy(args policy.Args) (bool, bool) {
+	return evalSessionPolicy(args, false)
 }
 
 // GetCombinedPolicy returns a combined policy combining all policies
-func (sys *IAMSys) GetCombinedPolicy(policies ...string) policy.Policy {
-	_, policy := sys.store.MergePolicies(strings.Join(policies, ","))
-	return policy
+func (sys *IAMSys) GetCombinedPolicy(policies ...string) (policy.Policy, error) {
+	_, combined, err := sys.store.MergePolicies(strings.Join(policies, ","))
+	return combined, err
 }
 
 // doesPolicyAllow - checks if the given policy allows the passed action with given args. This is rarely needed.
 // Notice there is no account name involved, so this is a dangerous function.
 func (sys *IAMSys) doesPolicyAllow(policy string, args policy.Args) bool {
 	// Policies were found, evaluate all of them.
-	return sys.GetCombinedPolicy(policy).IsAllowed(args)
+	combined, err := sys.GetCombinedPolicy(policy)
+	if err != nil {
+		iamLogIf(GlobalContext, err)
+		return false
+	}
+	return combined.IsAllowed(args)
 }
 
 // IsAllowed - checks given policy args is allowed to continue the Rest API.
@@ -2542,7 +2734,12 @@ func (sys *IAMSys) IsAllowed(args policy.Args) bool {
 		}
 		return ok
 	}
+	return sys.isAllowedLocally(args)
+}
 
+// isAllowedLocally evaluates args with the local policies only, as IsAllowed
+// does when no authorization plugin is configured.
+func (sys *IAMSys) isAllowedLocally(args policy.Args) bool {
 	// Policies don't apply to the owner.
 	if args.IsOwner {
 		return true
@@ -2578,7 +2775,12 @@ func (sys *IAMSys) IsAllowed(args policy.Args) bool {
 	}
 
 	// Policies were found, evaluate all of them.
-	return sys.GetCombinedPolicy(policies...).IsAllowed(args)
+	combined, err := sys.GetCombinedPolicy(policies...)
+	if err != nil {
+		iamLogIf(GlobalContext, err)
+		return false
+	}
+	return combined.IsAllowed(args)
 }
 
 // SetUsersSysType - sets the users system type, regular or LDAP.

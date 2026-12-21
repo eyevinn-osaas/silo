@@ -123,8 +123,8 @@ func (ies *IAMEtcdStore) saveIAMConfig(ctx context.Context, item any, itemPath s
 	return nil
 }
 
-func (ies *IAMEtcdStore) decodeIAMConfig(item any, data []byte, path string) error {
-	data, err := decryptData(data, path)
+func (ies *IAMEtcdStore) decodeIAMConfig(ctx context.Context, item any, data []byte, path string) error {
+	data, err := decryptData(ctx, data, path)
 	if err != nil {
 		return err
 	}
@@ -145,7 +145,7 @@ func (ies *IAMEtcdStore) loadIAMConfigBytes(ctx context.Context, path string) ([
 	if err != nil {
 		return nil, err
 	}
-	data, err = decryptData(data, path)
+	data, err = decryptData(ctx, data, path)
 	if err == nil {
 		ies.index.observe(path, data)
 	}
@@ -187,7 +187,7 @@ func (ies *IAMEtcdStore) loadPolicyDoc(ctx context.Context, policy string, m map
 }
 
 func (ies *IAMEtcdStore) getPolicyDocKV(ctx context.Context, kvs *mvccpb.KeyValue, m map[string]PolicyDoc) error {
-	data, err := decryptData(kvs.Value, string(kvs.Key))
+	data, err := decryptData(ctx, kvs.Value, string(kvs.Key))
 	if err != nil {
 		if err == errConfigNotFound {
 			return errNoSuchPolicy
@@ -211,38 +211,51 @@ func (ies *IAMEtcdStore) getPolicyDocKV(ctx context.Context, kvs *mvccpb.KeyValu
 }
 
 func (ies *IAMEtcdStore) loadPolicyDocs(ctx context.Context, m map[string]PolicyDoc) error {
-	ctx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
+	// Bound the etcd read without shortening the caller's decryption budget.
+	cctx, cancel := context.WithTimeout(ctx, defaultContextTimeout)
 	defer cancel()
 	//  Retrieve all keys and values to avoid too many calls to etcd in case of
 	//  a large number of policies
-	r, err := ies.client.Get(ctx, iamConfigPoliciesPrefix, etcd.WithPrefix())
+	r, err := ies.client.Get(cctx, iamConfigPoliciesPrefix, etcd.WithPrefix())
 	if err != nil {
 		return err
 	}
 
 	// Parse all values to construct the policies data model.
 	for _, kvs := range r.Kvs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err = ies.getPolicyDocKV(ctx, kvs, m); err != nil && !errors.Is(err, errNoSuchPolicy) {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (ies *IAMEtcdStore) getUserKV(ctx context.Context, userkv *mvccpb.KeyValue, userType IAMUserType, m map[string]UserIdentity, basePrefix string) error {
+	// Keep the original spelling until the name has been validated.
+	key := string(userkv.Key)
+	relative, inPrefix := strings.CutPrefix(key, basePrefix)
+	user, isIdentity := strings.CutSuffix(relative, SlashSeparator+iamIdentityFile)
+	if !inPrefix || !isIdentity || !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
-	err := ies.decodeIAMConfig(&u, userkv.Value, string(userkv.Key))
+	err := ies.decodeIAMConfig(ctx, &u, userkv.Value, key)
 	if err != nil {
 		if err == errConfigNotFound {
 			return errNoSuchUser
 		}
 		return err
 	}
-	user := extractPathPrefixAndSuffix(string(userkv.Key), basePrefix, path.Base(string(userkv.Key)))
 	return ies.addUser(ctx, user, userType, u, m)
 }
 
 func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMUserType, u UserIdentity, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	if u.Deleted {
 		if userType == stsUser && !u.ExpiresAt.IsZero() && UTCNow().After(u.ExpiresAt) {
 			bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
@@ -253,8 +266,8 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 		bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
 		return nil
 	}
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = user
+	if !u.bindAccessKey(user) {
+		return errNoSuchUser
 	}
 	if u.Credentials.SessionToken != "" {
 		jwtClaims, err := extractJWTClaims(u)
@@ -279,6 +292,9 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 }
 
 func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userType IAMUserType) (string, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return "", errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -287,13 +303,16 @@ func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userTyp
 		}
 		return "", err
 	}
-	if u.Deleted {
+	if u.Deleted || !u.bindAccessKey(user) {
 		return "", errNoSuchUser
 	}
 	return u.Credentials.SecretKey, nil
 }
 
 func (ies *IAMEtcdStore) loadUser(ctx context.Context, user string, userType IAMUserType, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -392,9 +411,9 @@ func (ies *IAMEtcdStore) loadMappedPolicy(ctx context.Context, name string, user
 	return nil
 }
 
-func (ies *IAMEtcdStore) getMappedPolicy(kv *mvccpb.KeyValue, m *xsync.MapOf[string, MappedPolicy], basePrefix string) error {
+func (ies *IAMEtcdStore) getMappedPolicy(ctx context.Context, kv *mvccpb.KeyValue, m *xsync.MapOf[string, MappedPolicy], basePrefix string) error {
 	var p MappedPolicy
-	err := ies.decodeIAMConfig(&p, kv.Value, string(kv.Key))
+	err := ies.decodeIAMConfig(ctx, &p, kv.Value, string(kv.Key))
 	if err != nil {
 		if err == errConfigNotFound {
 			return errNoSuchPolicy
@@ -434,7 +453,7 @@ func (ies *IAMEtcdStore) loadMappedPolicies(ctx context.Context, userType IAMUse
 
 	// Parse all policies mapping to create the proper data model
 	for _, kv := range r.Kvs {
-		if err = ies.getMappedPolicy(kv, m, basePrefix); err != nil && !errors.Is(err, errNoSuchPolicy) {
+		if err = ies.getMappedPolicy(ctx, kv, m, basePrefix); err != nil && !errors.Is(err, errNoSuchPolicy) {
 			return err
 		}
 	}
@@ -447,48 +466,31 @@ func (ies *IAMEtcdStore) watch(ctx context.Context, keyPath string) <-chan iamWa
 	// go routine to read events from the etcd watch channel and send them
 	// down `ch`
 	go func() {
-		for {
-		outerLoop:
-			watchCh := ies.client.Watch(ctx,
-				keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case watchResp, ok := <-watchCh:
-					if !ok {
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
+		defer close(ch)
+		for ctx.Err() == nil {
+			watchCh := ies.client.Watch(ctx, keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
+			for watchResp := range watchCh {
+				if err := watchResp.Err(); err != nil {
+					iamLogIf(ctx, err)
+					break
+				}
+				for _, event := range watchResp.Events {
+					created := event.IsModify() || event.IsCreate()
+					if !created && event.Type != etcd.EventTypeDelete {
+						continue
 					}
-					if err := watchResp.Err(); err != nil {
-						iamLogIf(ctx, err)
-						// log and retry.
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
-					}
-					for _, event := range watchResp.Events {
-						isCreateEvent := event.IsModify() || event.IsCreate()
-						isDeleteEvent := event.Type == etcd.EventTypeDelete
-
-						switch {
-						case isCreateEvent:
-							ch <- iamWatchEvent{
-								isCreated: true,
-								keyPath:   string(event.Kv.Key),
-							}
-						case isDeleteEvent:
-							ch <- iamWatchEvent{
-								isCreated: false,
-								keyPath:   string(event.Kv.Key),
-							}
-						}
+					select {
+					case ch <- iamWatchEvent{isCreated: created, keyPath: string(event.Kv.Key)}:
+					case <-ctx.Done():
+						return
 					}
 				}
+			}
+			// Reconnect after a watch failure unless the store is shutting down.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
 			}
 		}
 	}()

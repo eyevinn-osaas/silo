@@ -4,7 +4,6 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
@@ -29,6 +29,7 @@ const (
 	iamRevisionPeerPath  = "/v3/site-replication/peer/iam-revisions"
 	iamUserBoundaryType  = "silo-user-revocation"
 	iamGroupBoundaryType = "silo-group-revocation"
+	iamSTSDeleteType     = "silo-sts-revocation"
 	maxIAMRevisionBatch  = 128
 )
 
@@ -49,11 +50,26 @@ type iamGroupBoundary struct {
 // before applying any change that would lose revocation or member metadata.
 type iamReplicationItem struct {
 	madmin.SRIAMItem
+	STSExpiresAt    time.Time            `json:"stsExpiresAt,omitempty"`
 	GroupGrants     map[string]time.Time `json:"groupGrants,omitempty"`
 	GroupSnapshot   bool                 `json:"groupSnapshot,omitempty"`
 	UserRevocation  *iamUserBoundary     `json:"userRevocation,omitempty"`
 	GroupRevocation *iamGroupBoundary    `json:"groupRevocation,omitempty"`
 	RevokedBefore   time.Time            `json:"revokedBefore,omitempty"`
+}
+
+// Preserve a missing document on a policy deletion across JSON transport.
+// A nil json.RawMessage otherwise becomes a nonempty literal null, which
+// the receiving peer correctly rejects as a policy document.
+func (item iamReplicationItem) MarshalJSON() ([]byte, error) {
+	type wire iamReplicationItem
+	if item.Type != madmin.SRIAMItemPolicy || item.Policy != nil {
+		return json.Marshal(wire(item))
+	}
+	return json.Marshal(struct {
+		wire
+		Policy json.RawMessage `json:"policy,omitempty"`
+	}{wire: wire(item)})
 }
 
 type iamRevisionBatch struct {
@@ -148,13 +164,15 @@ func executeIAMRevisionRequest(ctx context.Context, client *madmin.AdminClient, 
 	return status, nil
 }
 
-type (
-	iamRecordBoundaryKey struct{}
-	iamGroupSnapshotKey  struct{}
-)
-
 func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SRIAMItem) (iamReplicationItem, error) {
 	out := iamReplicationItem{SRIAMItem: item}
+	if item.Type == iamSTSDeleteType {
+		r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(item.Name, stsUser))
+		if err != nil {
+			return out, err
+		}
+		out.STSExpiresAt = r.ExpiresAt
+	}
 	if item.Type == madmin.SRIAMItemSvcAcc && item.SvcAccChange != nil {
 		var key string
 		if item.SvcAccChange.Create != nil {
@@ -163,14 +181,46 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 			key = item.SvcAccChange.Update.AccessKey
 		}
 		if key != "" {
-			r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(key, svcUser))
+			// A create or an edit goes out as the account stored now: the
+			// whole record, under its revision, whatever the caller's item
+			// says. A peer orders items by revision and drops an older one,
+			// so an edit sent as the fields it changed would lose every
+			// earlier edit that did not reach the peer, or reaches it late.
+			// A later write that won before sending goes out in place of
+			// this one.
+			stored := make(map[string]UserIdentity, 1)
+			err := globalIAMSys.store.loadUser(ctx, key, svcUser, stored)
+			if err != nil && !errors.Is(err, errNoSuchUser) {
+				return out, err
+			}
+			u, ok := stored[key]
+			if !ok {
+				// Nothing is sent for an account that is deleted, expired or
+				// of a revoked parent meanwhile; a deletion replicates itself.
+				// A stored token that cannot be read is an error, and the
+				// account is not taken for sent.
+				var raw UserIdentity
+				err := globalIAMSys.store.loadIAMConfig(ctx, &raw, getUserIdentityPath(key, svcUser))
+				if err == nil && !raw.Deleted && !raw.Credentials.IsExpired() {
+					_, err = extractJWTClaims(raw)
+				}
+				if err != nil && !errors.Is(err, errConfigNotFound) {
+					return out, err
+				}
+				return out, errIAMStaleUpdate
+			}
+			// Root's service accounts stay local. Check the owner of the
+			// stored revision since the account may have been recreated.
+			if u.Credentials.ParentUser == globalActiveCred.AccessKey {
+				return out, errIAMStaleUpdate
+			}
+			snapshot, err := serviceAccountSnapshot(u)
 			if err != nil {
 				return out, err
 			}
-			if r.Deleted || r.timestamp().After(item.UpdatedAt) {
-				return out, errIAMStaleUpdate
-			}
-			out.RevokedBefore = r.RevokedBefore
+			out.SvcAccChange = &madmin.SRSvcAccChange{Create: &snapshot}
+			out.UpdatedAt = u.UpdatedAt
+			out.RevokedBefore = u.RevokedBefore
 		}
 	}
 	if item.Type == madmin.SRIAMItemGroupInfo && item.GroupInfo != nil && !item.GroupInfo.UpdateReq.IsRemove {
@@ -200,53 +250,85 @@ func (c *SiteReplicationSys) replicationItem(ctx context.Context, item madmin.SR
 		if err != nil {
 			return out, err
 		}
-		if !r.Deleted && !r.RevokedBefore.IsZero() {
-			out.Type, out.GroupInfo = iamGroupBoundaryType, nil
-			out.GroupRevocation = &iamGroupBoundary{Group: item.GroupInfo.UpdateReq.Group, Before: r.RevokedBefore}
-			out.UpdatedAt = r.RevokedBefore
-		}
+		applyIAMBoundaryEnvelope(&out, r)
 	}
 	if item.Type == madmin.SRIAMItemIAMUser && item.IAMUser != nil {
-		r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(item.IAMUser.AccessKey, regUser))
-		if err != nil {
-			return out, err
-		}
-		if item.IAMUser.IsDeleteReq && !r.Deleted && !r.RevokedBefore.IsZero() {
-			out.Type = iamUserBoundaryType
-			out.IAMUser = nil
-			out.UserRevocation = &iamUserBoundary{User: item.IAMUser.AccessKey, Before: r.RevokedBefore}
-			out.UpdatedAt = r.RevokedBefore
-		} else if !item.IAMUser.IsDeleteReq {
-			if r.Deleted || r.timestamp().After(item.UpdatedAt) {
+		key := item.IAMUser.AccessKey
+		if item.IAMUser.IsDeleteReq {
+			r, err := loadIAMRevision(ctx, globalIAMSys.store, getUserIdentityPath(key, regUser))
+			if err != nil {
+				return out, err
+			}
+			applyIAMBoundaryEnvelope(&out, r)
+		} else {
+			// Peers order whole users by revision. Even a status edit must
+			// carry the secret and status from the same stored revision.
+			stored := make(map[string]UserIdentity, 1)
+			err := globalIAMSys.store.loadUser(ctx, key, regUser, stored)
+			if err != nil && !errors.Is(err, errNoSuchUser) {
+				return out, err
+			}
+			u, ok := stored[key]
+			if !ok {
 				return out, errIAMStaleUpdate
 			}
-			out.RevokedBefore = r.RevokedBefore
+			// An empty secret would be interpreted as a status-only edit.
+			if !auth.IsSecretKeyValid(u.Credentials.SecretKey) {
+				return out, auth.ErrInvalidSecretKeyLength
+			}
+			status := madmin.AccountEnabled
+			if u.Credentials.Status == auth.AccountOff {
+				status = madmin.AccountDisabled
+			}
+			out.IAMUser = &madmin.SRIAMUser{
+				AccessKey: key,
+				UserReq: &madmin.AddOrUpdateUserReq{
+					SecretKey: u.Credentials.SecretKey,
+					Status:    status,
+				},
+			}
+			out.UpdatedAt = u.UpdatedAt
+			out.RevokedBefore = u.RevokedBefore
 		}
 	}
 	return out, nil
 }
 
 func applyIAMReplicationItem(ctx context.Context, item iamReplicationItem) error {
-	if item.GroupInfo != nil {
-		if item.GroupSnapshot {
-			ctx = context.WithValue(ctx, iamGroupSnapshotKey{}, true)
-		}
-		// A nil map also explicitly denotes unknown legacy grants. Do not
-		// turn an unrelated group edit into a new grant after a revocation.
-		ctx = withIAMGroupGrants(ctx, item.GroupGrants)
+	if !item.RevokedBefore.IsZero() && item.RevokedBefore.After(item.UpdatedAt) {
+		return errSRInvalidRequest(errInvalidArgument)
 	}
-	if !item.RevokedBefore.IsZero() {
-		if item.RevokedBefore.After(item.UpdatedAt) {
-			return errSRInvalidRequest(errInvalidArgument)
-		}
-		ctx = context.WithValue(ctx, iamRecordBoundaryKey{}, item.RevokedBefore)
+	if item.GroupInfo != nil || !item.RevokedBefore.IsZero() {
+		ctx = withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+			if item.GroupInfo != nil {
+				m.groupSnapshot = item.GroupSnapshot
+				m.groupGrants, m.hasGrants = item.GroupGrants, true
+			}
+			if !item.RevokedBefore.IsZero() {
+				m.boundary = item.RevokedBefore
+			}
+		})
 	}
 	switch item.Type {
+	case iamSTSDeleteType:
+		if item.Name == "" || strings.ContainsAny(item.Name, "/\\") || item.UpdatedAt.IsZero() {
+			return errSRInvalidRequest(errInvalidArgument)
+		}
+		if err := checkPeerIAMKey(item.Name); err != nil {
+			return err
+		}
+		if err := globalIAMSys.store.revokeTempUser(withPeerIAMCredential(ctx, item.UpdatedAt), item.Name, item.STSExpiresAt); err != nil {
+			return iamReplicationError(err)
+		}
+		globalIAMSys.notifyForUser(ctx, item.Name, true)
+		return nil
 	case iamUserBoundaryType:
 		if item.UserRevocation == nil || item.UserRevocation.User == "" || item.UserRevocation.Before.IsZero() {
 			return errSRInvalidRequest(errInvalidArgument)
 		}
-		return iamReplicationError(globalIAMSys.DeleteUser(withIAMReplicationTime(ctx, item.UserRevocation.Before), item.UserRevocation.User, true))
+		return globalSiteReplicationSys.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{
+			AccessKey: item.UserRevocation.User, IsDeleteReq: true,
+		}, item.UserRevocation.Before)
 	case iamGroupBoundaryType:
 		if item.GroupRevocation == nil || item.GroupRevocation.Group == "" || item.GroupRevocation.Before.IsZero() {
 			return errSRInvalidRequest(errInvalidArgument)
@@ -257,7 +339,7 @@ func applyIAMReplicationItem(ctx context.Context, item iamReplicationItem) error
 		if len(item.Policy) == 0 {
 			return globalSiteReplicationSys.PeerAddPolicyHandler(ctx, item.Name, nil, item.UpdatedAt)
 		}
-		p, err := policy.ParseConfig(bytes.NewReader(item.Policy))
+		p, err := parsePolicySnapshotBytes(item.Policy)
 		if err != nil {
 			return err
 		}

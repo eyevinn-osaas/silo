@@ -82,8 +82,8 @@ type Config struct {
 type Target struct {
 	status int32
 
-	totalMessages  int64
-	failedMessages int64
+	totalMessages  atomic.Int64
+	failedMessages atomic.Int64
 
 	wg sync.WaitGroup
 
@@ -141,8 +141,8 @@ func (h *Target) Stats() types.TargetStats {
 	h.logChMu.RUnlock()
 
 	return types.TargetStats{
-		TotalMessages:  atomic.LoadInt64(&h.totalMessages),
-		FailedMessages: atomic.LoadInt64(&h.failedMessages),
+		TotalMessages:  h.totalMessages.Load(),
+		FailedMessages: h.failedMessages.Load(),
 		QueueLength:    queueLength,
 	}
 }
@@ -203,9 +203,9 @@ func (h *Target) startKafkaLogger() {
 }
 
 func (h *Target) logEntry(entry any) {
-	atomic.AddInt64(&h.totalMessages, 1)
+	h.totalMessages.Add(1)
 	if err := h.send(entry); err != nil {
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.failedMessages.Add(1)
 		h.kconfig.LogOnce(context.Background(), err, h.kconfig.Topic)
 	}
 }
@@ -238,6 +238,8 @@ func (h *Target) init() error {
 	}
 
 	sconfig := sarama.NewConfig()
+	// Preserve SILO's default broker protocol when no version is configured.
+	sconfig.Version = sarama.V2_1_0_0
 	if h.kconfig.Version != "" {
 		kafkaVersion, err := sarama.ParseKafkaVersion(h.kconfig.Version)
 		if err != nil {
@@ -310,8 +312,9 @@ func (h *Target) IsOnline(_ context.Context) bool {
 	return atomic.LoadInt32(&h.status) == statusOnline
 }
 
-// Send log message 'e' to kafka target.
-func (h *Target) Send(ctx context.Context, entry any) error {
+// Send stores or queues an entry even if the request has ended.
+// The in-memory queue never waits for space.
+func (h *Target) Send(_ context.Context, entry any) error {
 	if h.store != nil {
 		// save the entry to the queue store which will be replayed to the target.
 		_, err := h.store.Put(entry)
@@ -326,17 +329,11 @@ func (h *Target) Send(ctx context.Context, entry any) error {
 
 	select {
 	case h.logCh <- entry:
-	case <-ctx.Done():
-		// return error only for context timedout.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ctx.Err()
-		}
-		return nil
 	default:
 		// log channel is full, do not wait and return
 		// an error immediately to the caller
-		atomic.AddInt64(&h.totalMessages, 1)
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.totalMessages.Add(1)
+		h.failedMessages.Add(1)
 		return errors.New("log buffer full")
 	}
 	return nil
@@ -351,10 +348,10 @@ func (h *Target) SendFromStore(key store.Key) (err error) {
 		}
 		return err
 	}
-	atomic.AddInt64(&h.totalMessages, 1)
+	h.totalMessages.Add(1)
 	err = h.send(auditEntry)
 	if err != nil {
-		atomic.AddInt64(&h.failedMessages, 1)
+		h.failedMessages.Add(1)
 		return err
 	}
 	// Delete the event from store.

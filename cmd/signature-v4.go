@@ -151,10 +151,17 @@ func getSignature(signingKey []byte, stringToSign string) string {
 	return hex.EncodeToString(sumHMAC(signingKey, []byte(stringToSign)))
 }
 
-// Check to see if Policy is signed correctly.
-func doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
-	// For SignV2 - Signature field will be valid
+// postPolicySignatureVersion keeps verification and policy conditions in sync.
+// The presence of the Signature field selects V2.
+func postPolicySignatureVersion(formValues http.Header) string {
 	if _, ok := formValues[xhttp.AmzSignatureV2]; ok {
+		return signV2Algorithm
+	}
+	return signV4Algorithm
+}
+
+func doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
+	if postPolicySignatureVersion(formValues) == signV2Algorithm {
 		return doesPolicySignatureV2Match(formValues)
 	}
 	return doesPolicySignatureV4Match(formValues)
@@ -187,6 +194,16 @@ func doesPolicySignatureV4Match(formValues http.Header) (auth.Credentials, APIEr
 	cred, _, s3Err := checkKeyValid(r, credHeader.accessKey)
 	if s3Err != ErrNone {
 		return cred, s3Err
+	}
+
+	if dateStr := formValues.Get(xhttp.AmzDate); dateStr != "" {
+		t, err := time.Parse(iso8601Format, dateStr)
+		if err != nil {
+			return cred, ErrMalformedDate
+		}
+		if credHeader.scope.date.Format(yyyymmdd) != t.UTC().Format(yyyymmdd) {
+			return cred, ErrSignatureDoesNotMatch
+		}
 	}
 
 	// Get signing key.
@@ -248,6 +265,9 @@ func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region s
 
 	// Save the date and expires.
 	t := pSignValues.Date
+	if pSignValues.Credential.scope.date.Format(yyyymmdd) != t.UTC().Format(yyyymmdd) {
+		return ErrSignatureDoesNotMatch
+	}
 	expireSeconds := int(pSignValues.Expires / time.Second)
 
 	// Construct new query.
@@ -387,6 +407,9 @@ func doesSignatureMatch(hashedPayload string, r *http.Request, region string, st
 	t, e := time.Parse(iso8601Format, date)
 	if e != nil {
 		return ErrMalformedDate
+	}
+	if signV4Values.Credential.scope.date.Format(yyyymmdd) != t.UTC().Format(yyyymmdd) {
+		return ErrSignatureDoesNotMatch
 	}
 
 	// Query string.

@@ -13,7 +13,6 @@ import (
 )
 
 type (
-	iamGroupGrantsKey   struct{}
 	iamGroupMutationKey struct{}
 	iamGroupMutation    struct {
 		Members    []string
@@ -24,10 +23,10 @@ type (
 
 // Merge the intended mutation with the record read under the distributed
 // revision lock, not the older cache used to prepare the request.
-func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupInfo) {
+func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupInfo) context.Context {
 	op, ok := ctx.Value(iamGroupMutationKey{}).(iamGroupMutation)
 	if !ok || previous.Deleted || previous.Version == 0 {
-		return
+		return ctx
 	}
 	members := set.CreateStringSet(previous.Members...)
 	grants := maps.Clone(previous.MemberGrants)
@@ -38,9 +37,18 @@ func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupI
 	case op.StatusOnly:
 		// Only the status changes.
 	case op.Remove:
+		origin, replicated := iamReplicationTime(ctx)
 		for _, member := range op.Members {
+			if replicated && grants[member].After(origin) {
+				continue
+			}
 			members.Remove(member)
 			delete(grants, member)
+		}
+		// Compare grants with the original removal time before preserving a
+		// newer group revision for the commit.
+		if replicated && previous.UpdatedAt.After(origin) {
+			ctx = withIAMReplicationTime(ctx, previous.UpdatedAt)
 		}
 		next.Status = previous.Status
 	default:
@@ -60,12 +68,7 @@ func mergeIAMGroupMutation(ctx context.Context, previous GroupInfo, next *GroupI
 	}
 	next.Members, next.MemberGrants = members.ToSlice(), grants
 	slices.Sort(next.Members)
-}
-
-// A non-nil map is supplied by the versioned peer envelope, including for
-// snapshots. Missing times are unknown, never the snapshot's newer timestamp.
-func withIAMGroupGrants(ctx context.Context, grants map[string]time.Time) context.Context {
-	return context.WithValue(ctx, iamGroupGrantsKey{}, grants)
+	return ctx
 }
 
 func (c *iamCache) effectiveGroupMembers(gi GroupInfo) []string {
@@ -76,6 +79,48 @@ func (c *iamCache) effectiveGroupMembers(gi GroupInfo) []string {
 		}
 	}
 	return members
+}
+
+// ExportIAM loads regular users first so the revision index includes their
+// current revocation boundaries, including those of deleted users.
+func (store *IAMStoreSys) groupsForExport(ctx context.Context) (map[string]GroupInfo, error) {
+	groups := make(map[string]GroupInfo)
+	if err := store.loadGroups(ctx, groups); err != nil {
+		return nil, err
+	}
+
+	// Import grants membership to every listed user. Filter the private
+	// copies from storage using the same revision checks as group lookups.
+	cache := store.rlock()
+	defer store.runlock()
+	for name, gi := range groups {
+		// A newer group revision may have been observed during the load.
+		r := cache.revisions.get(getGroupInfoPath(name))
+		if r.Deleted {
+			delete(groups, name)
+			continue
+		}
+		boundary := gi.RevokedBefore
+		if r.RevokedBefore.After(boundary) {
+			boundary = r.RevokedBefore
+		}
+
+		members := gi.Members[:0]
+		grants := make(map[string]time.Time, len(gi.MemberGrants))
+		for _, member := range gi.Members {
+			at, recorded := gi.MemberGrants[member]
+			if !cache.groupMemberAllowed(member, at, boundary) {
+				continue
+			}
+			members = append(members, member)
+			if recorded {
+				grants[member] = at
+			}
+		}
+		gi.Members, gi.MemberGrants = members, grants
+		groups[name] = gi
+	}
+	return groups, nil
 }
 
 func (c *iamCache) effectiveUserGroups(user string) []string {
@@ -94,8 +139,8 @@ func (c *iamCache) effectiveUserGroups(user string) []string {
 }
 
 func (c *iamCache) addGroupMembers(ctx context.Context, gi GroupInfo, members []string) (GroupInfo, error) {
-	grants, versioned := ctx.Value(iamGroupGrantsKey{}).(map[string]time.Time)
-	if boundary, ok := ctx.Value(iamRecordBoundaryKey{}).(time.Time); ok && boundary.After(gi.RevokedBefore) {
+	grants, versioned := iamGroupGrants(ctx)
+	if boundary, ok := iamRecordBoundary(ctx); ok && boundary.After(gi.RevokedBefore) {
 		gi.RevokedBefore = boundary
 	}
 	origin, replicated := iamReplicationTime(ctx)

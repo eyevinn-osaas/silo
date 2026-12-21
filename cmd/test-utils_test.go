@@ -62,11 +62,13 @@ import (
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/config/storageclass"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 // TestMain to set up global env.
@@ -102,7 +104,7 @@ func TestMain(m *testing.M) {
 	// Disable printing console messages during tests.
 	color.Output = io.Discard
 	// Disable Error logging in testing.
-	logger.DisableLog = true
+	logger.DisableLog.Store(true)
 
 	// Uncomment the following line to see trace logs during unit tests.
 	// logger.AddTarget(console.New())
@@ -187,7 +189,24 @@ func calculateStreamContentLength(dataLen, chunkSize int64) int64 {
 	return streamLen
 }
 
+// startTestIAM keeps background refresh active for the lifetime of a test
+// server. Join both refresh and watch workers before replacing the globals
+// or shutting down the backing store.
+func startTestIAM(ctx context.Context, obj ObjectLayer, client *etcd.Client) context.CancelFunc {
+	ctx, cancel := context.WithCancel(ctx)
+	sys := globalIAMSys
+	sys.Init(ctx, obj, client, 2*time.Second)
+	return func() {
+		cancel()
+		sys.workers.Wait()
+	}
+}
+
 func prepareFS(ctx context.Context) (ObjectLayer, string, error) {
+	return prepareFSWithDisks(ctx, nil)
+}
+
+func prepareFSWithDisks(ctx context.Context, wrapDisk func(StorageAPI) StorageAPI) (ObjectLayer, string, error) {
 	nDisks := 1
 	fsDirs, err := getRandomDisks(nDisks)
 	if err != nil {
@@ -198,10 +217,34 @@ func prepareFS(ctx context.Context) (ObjectLayer, string, error) {
 		return nil, "", err
 	}
 
+	wrapTestDisks(obj, wrapDisk)
 	initAllSubsystems(ctx)
 
-	globalIAMSys.Init(ctx, obj, globalEtcdClient, 2*time.Second)
+	// Callers may immediately reinitialize the subsystems with a new config.
+	globalIAMSys.loadInitialConfig(ctx, obj, globalEtcdClient)
 	return obj, fsDirs[0], nil
+}
+
+// wrapTestDisks installs fixture disks before IAM starts reading them. Keep
+// the production getters unchanged and retain the wrappers until shutdown;
+// restoring a getter while an IAM Walk is in flight races that reader.
+func wrapTestDisks(obj ObjectLayer, wrapDisk func(StorageAPI) StorageAPI) {
+	if wrapDisk == nil {
+		return
+	}
+	for _, pool := range obj.(*erasureServerPools).serverPools {
+		pool.erasureDisksMu.Lock()
+		for i, set := range pool.erasureDisks {
+			disks := append([]StorageAPI(nil), set...)
+			for j, disk := range disks {
+				if disk != nil {
+					disks[j] = wrapDisk(disk)
+				}
+			}
+			pool.erasureDisks[i] = disks
+		}
+		pool.erasureDisksMu.Unlock()
+	}
 }
 
 func prepareErasureSets32(ctx context.Context) (ObjectLayer, []string, error) {
@@ -381,7 +424,14 @@ func initTestServerWithBackend(ctx context.Context, t TestErrHandler, testServer
 
 	initConfigSubsystem(ctx, objLayer)
 
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
+	stopIAM := startTestIAM(ctx, objLayer, globalEtcdClient)
+	cancel := testServer.cancel
+	testServer.cancel = func() {
+		cancel()
+		stopIAM()
+	}
+	// Also drain workers if a setup assertion aborts before Stop can run.
+	t.Cleanup(testServer.cancel)
 
 	globalEventNotifier.InitBucketTargets(ctx, objLayer)
 
@@ -503,6 +553,11 @@ func resetTestGlobals() {
 	resetGlobalHealState()
 	// Reset globalIAMSys to `nil`
 	resetGlobalIAMSys()
+	// Object-layer fixtures must not reuse the preceding IAM suite's etcd store.
+	globalEtcdClient = nil
+	storageclass.ConfigLock.Lock()
+	globalStorageClass = storageclass.Config{}
+	storageclass.ConfigLock.Unlock()
 }
 
 // Configure the server for the test run.
@@ -912,32 +967,20 @@ func preSignV2(req *http.Request, accessKeyID, secretAccessKey string, expires i
 		req.Header.Set("Expires", expiresStr)
 	}
 
-	// url.RawPath will be valid if path has any encoded characters, if not it will
-	// be empty - in which case we need to consider url.Path (bug in net/http?)
-	encodedResource := req.URL.RawPath
-	encodedQuery := req.URL.RawQuery
-	if encodedResource == "" {
-		splits := strings.SplitN(req.URL.Path, "?", 2)
-		encodedResource = splits[0]
-		if len(splits) == 2 {
-			encodedQuery = splits[1]
-		}
-	}
-
-	unescapedQueries, err := unescapeQueries(encodedQuery)
+	query, err := parseV2Query(req.URL.RawQuery)
 	if err != nil {
 		return err
 	}
 
 	// Get presigned string to sign.
-	stringToSign := getStringToSignV2(req.Method, encodedResource, strings.Join(unescapedQueries, "&"), req.Header, expiresStr)
+	encodedResource, _, _ := strings.Cut(req.URL.RequestURI(), "?")
+	stringToSign := getStringToSignV2(req.Method, encodedResource, query, req.Header, expiresStr)
 	hm := hmac.New(sha1.New, []byte(secretAccessKey))
 	hm.Write([]byte(stringToSign))
 
 	// Calculate signature.
 	signature := base64.StdEncoding.EncodeToString(hm.Sum(nil))
 
-	query := req.URL.Query()
 	// Handle specially for Google Cloud Storage.
 	query.Set("AWSAccessKeyId", accessKeyID)
 	// Fill in Expires for presigned query.
@@ -1550,7 +1593,8 @@ func initAPIHandlerTest(ctx context.Context, obj ObjectLayer, endpoints []string
 
 	initConfigSubsystem(ctx, obj)
 
-	globalIAMSys.Init(ctx, obj, globalEtcdClient, 2*time.Second)
+	// The handler borrows the object layer and has no worker lifetime of its own.
+	globalIAMSys.loadInitialConfig(ctx, obj, globalEtcdClient)
 
 	// get random bucket name.
 	bucketName := getRandomBucketName()
@@ -1750,6 +1794,7 @@ type ExecObjectLayerAPITestArgs struct {
 	objAPITest        objAPITestType
 	endpoints         []string
 	init              func()
+	wrapDisk          func(StorageAPI) StorageAPI
 	makeBucketOptions MakeBucketOptions
 }
 
@@ -1763,7 +1808,7 @@ func ExecObjectLayerAPITest(args ExecObjectLayerAPITestArgs) {
 	// this is to make sure that the tests are not affected by modified value.
 	resetTestGlobals()
 
-	objLayer, fsDir, err := prepareFS(ctx)
+	objLayer, fsDir, err := prepareFSWithDisks(ctx, args.wrapDisk)
 	if err != nil {
 		args.t.Fatalf("Initialization of object layer failed for single node setup: %s", err)
 	}
@@ -1798,6 +1843,7 @@ func ExecObjectLayerAPITest(args ExecObjectLayerAPITestArgs) {
 	}
 	defer objLayer.Shutdown(ctx)
 
+	wrapTestDisks(objLayer, args.wrapDisk)
 	bucketErasure, erAPIRouter, err := initAPIHandlerTest(ctx, objLayer, args.endpoints, args.makeBucketOptions)
 	if err != nil {
 		args.t.Fatalf("Initialization of API handler tests failed: <ERROR> %s", err)
@@ -1863,12 +1909,10 @@ func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 			t.Fatal("Unexpected error", err)
 		}
 		initConfigSubsystem(ctx, objLayer)
-		globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-		// Executing the object layer tests for single node setup.
-		objTest(objLayer, ErasureSDStr, t)
-
-		// Call clean up functions
+		func() {
+			defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+			objTest(objLayer, ErasureSDStr, t)
+		}()
 		cancel()
 		setObjectLayer(newObjectLayerFn())
 		removeRoots([]string{fsDir})
@@ -1888,10 +1932,10 @@ func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 		}
 		setObjectLayer(objLayer)
 		initConfigSubsystem(ctx, objLayer)
-		globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-		// Executing the object layer tests for Erasure.
-		objTest(objLayer, ErasureTestStr, t)
+		func() {
+			defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+			objTest(objLayer, ErasureTestStr, t)
+		}()
 
 		objLayer.Shutdown(context.Background())
 		if localMetacacheMgr != nil {
@@ -1920,10 +1964,10 @@ func ExecObjectLayerTestWithDirs(t TestErrHandler, objTest objTestTypeWithDirs) 
 	}
 	setObjectLayer(objLayer)
 	initConfigSubsystem(ctx, objLayer)
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-	// Executing the object layer tests for Erasure.
-	objTest(objLayer, ErasureTestStr, fsDirs, t)
+	func() {
+		defer startTestIAM(ctx, objLayer, globalEtcdClient)()
+		objTest(objLayer, ErasureTestStr, fsDirs, t)
+	}()
 
 	objLayer.Shutdown(context.Background())
 	if localMetacacheMgr != nil {

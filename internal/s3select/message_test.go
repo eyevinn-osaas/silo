@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/minio/minio-go/v7"
 )
@@ -167,6 +168,9 @@ func TestMessageWriterStagesRecordsLargerThanTheBuffer(t *testing.T) {
 		if !withError && err != nil {
 			t.Fatalf("unexpected error on the success path: %v", err)
 		}
+		if !withError && !bytes.Contains(w.response, newStatsMessage(10, 10, int64(len(want)))) {
+			t.Fatalf("final Stats event did not report %d returned bytes", len(want))
+		}
 	}
 }
 
@@ -190,4 +194,25 @@ func TestMessageWriterSuccessOrder(t *testing.T) {
 	if err != nil || string(records) != "{\"id\":1}\n{\"id\":2}\n" {
 		t.Fatalf("records %q err %v", records, err)
 	}
+}
+
+func TestMessageWriterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &testResponseWriter{}
+		writer := newMessageWriter(w, nil)
+		if err := writer.SendRecord(newTestRecord("pending")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait() // Stage the record without advancing the flush timer.
+		writer.Close()
+		select {
+		case <-writer.doneCh:
+		default:
+			t.Fatal("Close returned before the writer stopped")
+		}
+		writer.Close()
+		if len(w.response) != 0 {
+			t.Fatalf("Close emitted %q", w.response)
+		}
+	})
 }

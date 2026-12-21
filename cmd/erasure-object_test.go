@@ -28,10 +28,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/config/storageclass"
 )
 
@@ -737,6 +743,88 @@ func TestHeadObjectNoQuorum(t *testing.T) {
 	}
 }
 
+type quorumVersionDisk struct {
+	StorageAPI
+	raw     RawFileInfo
+	deleted []string
+}
+
+func (d *quorumVersionDisk) IsOnline() bool { return true }
+
+func (d *quorumVersionDisk) ReadXL(context.Context, string, string, bool) (RawFileInfo, error) {
+	return d.raw, nil
+}
+
+func (d *quorumVersionDisk) DeleteVersion(_ context.Context, _, _ string, fi FileInfo, _ bool, _ DeleteOptions) error {
+	d.deleted = append(d.deleted, fi.VersionID)
+	return nil
+}
+
+func TestGetObjectFileInfoQuorumVersion(t *testing.T) {
+	const object = "object"
+	version := func(sec int64) FileInfo {
+		fi := newFileInfo(object, 6, 2)
+		fi.VersionID, fi.DataDir = mustGetUUID(), mustGetUUID()
+		fi.ModTime, fi.Size = time.Unix(sec, 0).UTC(), 1024
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		return fi
+	}
+	older, newer := version(1), version(2)
+
+	// All drives have the older version. Four matching histories select a
+	// version, but this object's data needs six drives for a successful read.
+	for _, tc := range []struct {
+		name        string
+		newerCopies int
+		readData    bool
+		wantVersion string
+		wantDeletes []string
+	}{
+		{name: "older in quorum", newerCopies: 1, wantVersion: older.VersionID},
+		{name: "newer readable", newerCopies: 8, readData: true, wantVersion: newer.VersionID},
+		{name: "newer dangling", newerCopies: 5, wantDeletes: []string{newer.VersionID}},
+		{name: "newer dangling with data", newerCopies: 5, readData: true, wantDeletes: []string{newer.VersionID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disks := make([]StorageAPI, 8)
+			for i := range disks {
+				var xl xlMetaV2
+				for _, fi := range []FileInfo{older, newer} {
+					if fi.VersionID == newer.VersionID && i < len(disks)-tc.newerCopies {
+						continue
+					}
+					fi.Erasure.Index = fi.Erasure.Distribution[i]
+					if err := xl.AddVersion(fi); err != nil {
+						t.Fatal(err)
+					}
+				}
+				buf, err := xl.AppendTo(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				disks[i] = &quorumVersionDisk{raw: RawFileInfo{Buf: buf}}
+			}
+			er := erasureObjects{
+				setDriveCount: len(disks), defaultParityCount: 2,
+				getDisks: func() []StorageAPI { return disks },
+			}
+			fi, _, _, err := er.getObjectFileInfo(t.Context(), "bucket", object, ObjectOptions{Versioned: true}, tc.readData)
+			if tc.wantVersion == "" {
+				if !isErrObjectNotFound(err) {
+					t.Fatalf("expected object not found after cleanup, got %v", err)
+				}
+			} else if err != nil || fi.VersionID != tc.wantVersion {
+				t.Fatalf("got version %q, err %v, want %q", fi.VersionID, err, tc.wantVersion)
+			}
+			for i, disk := range disks {
+				if got := disk.(*quorumVersionDisk).deleted; !slices.Equal(got, tc.wantDeletes) {
+					t.Errorf("drive %d deleted %q, want %q", i, got, tc.wantDeletes)
+				}
+			}
+		})
+	}
+}
+
 func TestPutObjectNoQuorum(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -933,6 +1021,85 @@ func TestPutObjectSmallInlineData(t *testing.T) {
 	gr.Close()
 	if !bytes.Equal(output.Bytes(), bigData) {
 		t.Fatalf("Corrupted data found")
+	}
+}
+
+func TestDataWriteInlineMetadata(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	// With a zero inline threshold only the empty object is inlined.
+	setTestStandardParity(t, 2)
+	const note = "x-amz-meta-note"
+	source := putConsistencyObject(t, z, bucket, "empty", 0, "", ObjectOptions{
+		UserDefined: map[string]string{note: "keep"},
+	})
+	if !source.Inlined {
+		t.Fatal("empty PUT did not set its inline marker")
+	}
+
+	opts := ObjectOptions{UserDefined: source.UserDefined}
+	putConsistencyObject(t, z, bucket, "external", 0, "data", opts)
+	id, parts := multipartConditionUpload(t, z, bucket, "multipart", 0, opts)
+	staged, _, err := set.checkUploadIDExists(ctx, bucket, "multipart", id, false)
+	if err != nil || staged.InlineData() || staged.Metadata[note] != "keep" {
+		t.Fatalf("staged upload: inline=%v note=%q err=%v", staged.InlineData(), staged.Metadata[note], err)
+	}
+	// A pending upload initiated before an upgrade can still have the marker.
+	rewriteMultipartIdentity(t, set, bucket, "multipart", id, func(metadata map[string]string) {
+		metadata[ReservedMetadataPrefixLower+"inline-data"] = "true"
+	})
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, "multipart", id, parts, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !(FileInfo{Metadata: source.UserDefined}).InlineData() {
+		t.Fatal("data write cleared the caller's inline marker")
+	}
+	for _, key := range []string{"external", "multipart"} {
+		for i, disk := range set.getDisks() {
+			fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+			if err != nil || fi.InlineData() || fi.Metadata[note] != "keep" {
+				t.Fatalf("%s disk %d: inline=%v note=%q err=%v", key, i, fi.InlineData(), fi.Metadata[note], err)
+			}
+		}
+	}
+}
+
+func TestHealLegacyMultipartLayout(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	setTestStandardParity(t, 2)
+	const key = "multipart"
+	disks, swap := installListingDiskSwitch(set)
+	defer swap(disks)
+	offline := slices.Clone(disks)
+	offline[0] = nil
+	swap(offline)
+	parts := []string{strings.Repeat("a", globalMinPartSize), "tail"}
+	migrationTestObject(t, z, bucket, key, 0, true, parts, ObjectOptions{Speedtest: true})
+	swap(disks)
+
+	// Model an older copy whose metadata kept the source layout. The
+	// returning drive must receive both parts as independently readable files.
+	for _, disk := range disks[1:] {
+		fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi.SetInlineData()
+		if err := disk.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := set.HealObject(ctx, bucket, key, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := disks[0].ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+	if err != nil || fi.InlineData() || len(fi.Parts) != len(parts) {
+		t.Fatalf("repaired layout: inline=%v parts=%d err=%v", fi.InlineData(), len(fi.Parts), err)
+	}
+	resp, err := disks[0].VerifyFile(ctx, bucket, key, fi)
+	if err != nil || resp == nil || !slices.Equal(resp.Results, []int{checkPartSuccess, checkPartSuccess}) {
+		t.Fatalf("repaired parts: %v, %v", resp, err)
 	}
 }
 
@@ -1300,5 +1467,251 @@ func TestJoinErrs(t *testing.T) {
 		if got := joinErrs(testCase.errs); got != testCase.expected {
 			t.Errorf("Test %d: expected %q, got %q", i+1, testCase.expected, got)
 		}
+	}
+}
+
+type stagedDataGoneDisk struct {
+	StorageAPI
+}
+
+func (d stagedDataGoneDisk) RenameData(ctx context.Context, srcVolume, srcPath string, fi FileInfo, dstVolume, dstPath string, opts RenameOptions) (RenameDataResp, error) {
+	if err := d.Delete(ctx, srcVolume, srcPath, DeleteOptions{Recursive: true, Immediate: true}); err != nil {
+		return RenameDataResp{}, err
+	}
+	return d.StorageAPI.RenameData(ctx, srcVolume, srcPath, fi, dstVolume, dstPath, opts)
+}
+
+// stagedDataGoneDisks makes every drive of the only set lose the staged data
+// of a write right before RenameData, as when the caller has already given up
+// and removed it. It returns a function that restores the drives.
+func stagedDataGoneDisks(z *erasureServerPools) func() {
+	// Swap the drives behind the set's getDisks under the mutex that
+	// getDisks takes, so that background readers do not race the swap.
+	sets := z.serverPools[0]
+	sets.erasureDisksMu.Lock()
+	disks := sets.erasureDisks[0]
+	original := slices.Clone(disks)
+	for i, disk := range disks {
+		disks[i] = stagedDataGoneDisk{StorageAPI: disk}
+	}
+	sets.erasureDisksMu.Unlock()
+	return func() {
+		sets.erasureDisksMu.Lock()
+		copy(sets.erasureDisks[0], original)
+		sets.erasureDisksMu.Unlock()
+	}
+}
+
+// A write whose staged data is gone before the drives rename it fails. The
+// object directory the drives create for it must not stay behind: it is
+// invisible while its parent holds other objects, but once they are deleted
+// the parent can no longer be removed and is listed as an empty prefix.
+func TestRenameDataStagedDataGoneLeavesNoPrefix(t *testing.T) {
+	ctx := t.Context()
+	obj, dirs, err := prepareErasure16(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(context.Background())
+	defer removeRoots(dirs)
+	z := obj.(*erasureServerPools)
+	const bucket = "bucket"
+	const sibling, putObject, mpuObject = "day=1/b=9/sibling", "day=1/b=9/put", "day=1/b=9/mpu"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte{'a'}, 8<<20) // above the inline limit: data goes to a data dir
+	if _, err := z.PutObject(ctx, bucket, sibling, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := z.NewMultipartUpload(ctx, bucket, mpuObject, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, err := z.PutObjectPart(ctx, bucket, mpuObject, res.UploadID, 1, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restore := stagedDataGoneDisks(z)
+	if _, err := z.PutObject(ctx, bucket, putObject, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{}); err == nil {
+		t.Error("PutObject succeeded without its staged data")
+	}
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, mpuObject, res.UploadID, []CompletePart{{PartNumber: 1, ETag: pi.ETag}}, ObjectOptions{}); err == nil {
+		t.Error("CompleteMultipartUpload succeeded without its staged data")
+	}
+	restore()
+
+	if _, err := z.DeleteObject(ctx, bucket, sibling, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", "day=1/", "day=1/b=9/"} {
+		res, err := z.ListObjectsV2(ctx, bucket, prefix, "", "/", 1000, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Objects) != 0 || len(res.Prefixes) != 0 {
+			t.Errorf("ListObjectsV2 %q: %d objects, prefixes %v, want none", prefix, len(res.Objects), res.Prefixes)
+		}
+	}
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(dir, bucket, "day=1")); !os.IsNotExist(err) {
+			t.Errorf("%s: day=1 is still on the drive (%v)", dir, err)
+		}
+	}
+}
+
+// A failed overwrite whose staged data is gone must keep the existing object.
+func TestRenameDataStagedDataGoneKeepsExistingObject(t *testing.T) {
+	ctx := t.Context()
+	obj, dirs, err := prepareErasure16(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(context.Background())
+	defer removeRoots(dirs)
+	z := obj.(*erasureServerPools)
+	const bucket, object = "bucket", "day=1/b=9/object"
+	if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte{'a'}, 8<<20) // above the inline limit: data goes to a data dir
+	if _, err := z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	restore := stagedDataGoneDisks(z)
+	other := bytes.Repeat([]byte{'b'}, 8<<20)
+	if _, err := z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, bytes.NewReader(other), int64(len(other)), "", ""), ObjectOptions{}); err == nil {
+		t.Error("overwrite succeeded without its staged data")
+	}
+	restore()
+
+	var buf bytes.Buffer
+	if err := GetObject(ctx, z, bucket, object, 0, int64(len(body)), &buf, "", ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), body) {
+		t.Error("existing object content changed")
+	}
+}
+
+// A failed RenameData that runs late removes its object directory while it is
+// empty. When it does so on a drive between the directory creation and the
+// rename of another write of the same key, that write must create the
+// directory again and succeed instead of failing on the drive.
+func TestRenameDataSurvivesConcurrentEmptyDirCleanup(t *testing.T) {
+	if runtime.GOOS == globalWindowsOSName {
+		t.Skip("directory creation is not traced on Windows")
+	}
+	for _, tc := range []struct {
+		name      string
+		size      int
+		multipart bool
+	}{
+		{"put", 8 << 20, false},
+		{"inline_put", 1 << 10, false},
+		{"multipart", 8 << 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			obj, dirs, err := prepareErasure16(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer obj.Shutdown(context.Background())
+			defer removeRoots(dirs)
+			z := obj.(*erasureServerPools)
+			const bucket, object = "bucket", "day=1/b=9/object"
+			if err := z.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			body := bytes.Repeat([]byte{'a'}, tc.size)
+			var uploadID, etag string
+			if tc.multipart {
+				res, err := z.NewMultipartUpload(ctx, bucket, object, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pi, err := z.PutObjectPart(ctx, bucket, object, res.UploadID, 1, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				uploadID, etag = res.UploadID, pi.ETag
+			}
+
+			drives := make(map[string]*xlStorage)
+			for _, disk := range z.serverPools[0].sets[0].getDisks() {
+				s := disk.(*xlStorageDiskIDCheck).storage
+				drives[filepath.Join(s.drivePath, bucket, filepath.FromSlash(object))] = s
+			}
+			var mu sync.Mutex
+			hit := make(map[string]bool)
+			var hits atomic.Int32
+			var lateErrs []error
+			traceOSCalls(t, func(tr madmin.TraceInfo) {
+				if tr.FuncName != "os.Mkdir" || tr.Error != "" {
+					return
+				}
+				s := drives[tr.Path]
+				if s == nil {
+					return
+				}
+				mu.Lock()
+				first := !hit[tr.Path]
+				hit[tr.Path] = true
+				mu.Unlock()
+				if !first {
+					return
+				}
+				// The write has just created the object directory on this
+				// drive. A late RenameData of the same key, whose staged data
+				// is gone, fails now and removes the empty directory.
+				fi := newFileInfo(object, 8, 8)
+				fi.DataDir, fi.VersionID = mustGetUUID(), mustGetUUID()
+				fi.Erasure.Index = 1
+				fi.ModTime = time.Now().UTC()
+				fi.Size = 1
+				fi.AddObjectPart(1, "", 1, 1, fi.ModTime, nil, nil)
+				// Inject a filesystem race below the drive guard. Normal
+				// same-key publications now serialize before reaching this code.
+				_, err := s.renameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{})
+				if _, serr := os.Stat(tr.Path); !os.IsNotExist(serr) {
+					err = fmt.Errorf("late RenameData left %s (%v, rename error %v)", tr.Path, serr, err)
+				} else if errors.Is(err, errFileNotFound) {
+					err = nil
+				}
+				mu.Lock()
+				if err != nil {
+					lateErrs = append(lateErrs, err)
+				}
+				mu.Unlock()
+				hits.Add(1)
+			})
+
+			if tc.multipart {
+				_, err = z.CompleteMultipartUpload(ctx, bucket, object, uploadID, []CompletePart{{PartNumber: 1, ETag: etag}}, ObjectOptions{})
+			} else {
+				_, err = z.PutObject(ctx, bucket, object, mustGetPutObjReader(t, bytes.NewReader(body), int64(len(body)), "", ""), ObjectOptions{})
+			}
+			if n := hits.Load(); n != int32(len(dirs)) {
+				t.Fatalf("late cleanup ran on %d drives, want %d", n, len(dirs))
+			}
+			mu.Lock()
+			for _, lateErr := range lateErrs {
+				t.Error(lateErr)
+			}
+			mu.Unlock()
+			if err != nil {
+				t.Fatalf("write failed after a concurrent cleanup: %v", err)
+			}
+			var buf bytes.Buffer
+			if err := GetObject(ctx, z, bucket, object, 0, int64(len(body)), &buf, "", ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), body) {
+				t.Fatal("object content differs")
+			}
+		})
 	}
 }

@@ -25,20 +25,29 @@ import (
 
 	"github.com/minio/kms-go/kes"
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
+
+// adminObjectLayer sends the standard readiness error if admin requests cannot be served.
+func adminObjectLayer(ctx context.Context, w http.ResponseWriter, r *http.Request) ObjectLayer {
+	objectAPI := newObjectLayerFn()
+	if objectAPI == nil || globalNotificationSys == nil {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+		return nil
+	}
+	return objectAPI
+}
 
 // validateAdminReq will validate request against and return whether it is allowed.
 // If any of the supplied actions are allowed it will be successful.
 // If nil ObjectLayer is returned, the operation is not permitted.
 // When nil ObjectLayer has been returned an error has always been sent to w.
 func validateAdminReq(ctx context.Context, w http.ResponseWriter, r *http.Request, actions ...policy.AdminAction) (ObjectLayer, auth.Credentials) {
-	// Get current object layer instance.
-	objectAPI := newObjectLayerFn()
-	if objectAPI == nil || globalNotificationSys == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+	objectAPI := adminObjectLayer(ctx, w, r)
+	if objectAPI == nil {
 		return nil, auth.Credentials{}
 	}
 
@@ -58,6 +67,70 @@ func validateAdminReq(ctx context.Context, w http.ResponseWriter, r *http.Reques
 	}
 	writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 	return nil, auth.Credentials{}
+}
+
+// validateAdminBucketReq is for operations requiring a single named bucket.
+func validateAdminBucketReq(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string) (ObjectLayer, auth.Credentials) {
+	objectAPI, cred, _ := authorizeAdminBucket(ctx, w, r, action, bucket, false)
+	return objectAPI, cred
+}
+
+// authorizeAdminBucket checks the same bucket the handler will use. Operations
+// spanning multiple buckets retain their original request-level permission check.
+func authorizeAdminBucket(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string, allowEmpty bool) (ObjectLayer, auth.Credentials, bool) {
+	objectAPI := adminObjectLayer(ctx, w, r)
+	if objectAPI == nil {
+		return nil, auth.Credentials{}, false
+	}
+
+	cred, owner, code := validateAdminSignature(ctx, r, "")
+	if code == ErrNone {
+		code = checkAdminBucketAction(r, cred, owner, action, bucket, allowEmpty)
+	}
+	if code != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+		return nil, auth.Credentials{}, false
+	}
+	return objectAPI, cred, owner
+}
+
+func checkAdminBucketAction(r *http.Request, cred auth.Credentials, owner bool, action policy.AdminAction, bucket string, allowEmpty bool) APIErrorCode {
+	if (!allowEmpty || bucket != "") && (isMinioReservedBucket(bucket) || s3utils.CheckValidBucketName(bucket) != nil) {
+		return ErrInvalidBucketName
+	}
+	if !adminActionAllowed(r, cred, owner, action, bucket) {
+		return ErrAccessDenied
+	}
+	return ErrNone
+}
+
+// validateAdminBucketScope also accepts an empty bucket. Callers must check
+// every concrete bucket with the returned function before using it.
+func validateAdminBucketScope(ctx context.Context, w http.ResponseWriter, r *http.Request, action policy.AdminAction, bucket string) (ObjectLayer, func(string) APIErrorCode) {
+	objectAPI, cred, owner := authorizeAdminBucket(ctx, w, r, action, bucket, true)
+	if objectAPI == nil {
+		return nil, nil
+	}
+	if bucket != "" {
+		return objectAPI, func(name string) APIErrorCode {
+			if name != bucket {
+				return ErrAccessDenied
+			}
+			return ErrNone
+		}
+	}
+
+	// Archive entries and backlog records can repeat a bucket many times.
+	// Decisions are local to this request and used serially by the handler.
+	checked := make(map[string]APIErrorCode)
+	return objectAPI, func(name string) APIErrorCode {
+		if code, found := checked[name]; found {
+			return code
+		}
+		code := checkAdminBucketAction(r, cred, owner, action, name, false)
+		checked[name] = code
+		return code
+	}
 }
 
 // AdminError - is a generic error for all admin APIs.
@@ -118,13 +191,19 @@ func toAdminAPIErr(ctx context.Context, err error) APIError {
 				Description:    err.Error(),
 				HTTPStatusCode: http.StatusBadRequest,
 			}
+		case errors.Is(err, errInvalidSvcAcctExpiration):
+			apiErr = APIError{
+				Code:           "XMinioAdminInvalidArgument",
+				Description:    err.Error(),
+				HTTPStatusCode: http.StatusBadRequest,
+			}
 		case errors.Is(err, errDecommissionAlreadyRunning):
 			apiErr = APIError{
 				Code:           "XMinioDecommissionNotAllowed",
 				Description:    err.Error(),
 				HTTPStatusCode: http.StatusBadRequest,
 			}
-		case errors.Is(err, errDecommissionComplete):
+		case errors.Is(err, errDecommissionComplete), errors.Is(err, errDecommissionLastActivePool):
 			apiErr = APIError{
 				Code:           "XMinioDecommissionNotAllowed",
 				Description:    err.Error(),
@@ -229,10 +308,9 @@ func toAdminAPIErr(ctx context.Context, err error) APIError {
 	return apiErr
 }
 
-// toAdminAPIErrCode - converts errErasureWriteQuorum error to admin API
-// specific error.
+// Admin configuration writes have their own quorum error code.
 func toAdminAPIErrCode(ctx context.Context, err error) APIErrorCode {
-	if errors.Is(err, errErasureWriteQuorum) {
+	if errors.Is(err, errErasureWriteQuorum) || errors.Is(err, errLockWriteQuorum) {
 		return ErrAdminConfigNoQuorum
 	}
 	return toAPIErrorCode(ctx, err)

@@ -100,16 +100,12 @@ func kmsKeyIDFromMetadata(metadata map[string]string) string {
 	return ARNPrefix + kmsID
 }
 
-// DecryptETags decryptes the ETag of all ObjectInfos using the KMS.
+// DecryptETags adjusts object sizes and ETags for listings. It decrypts
+// single-part SSE-S3 ETags in batches and formats SSE-C and SSE-KMS ETags.
 //
-// It adjusts the size of all encrypted objects since encrypted
-// objects are slightly larger due to encryption overhead.
-// Further, it decrypts all single-part SSE-S3 encrypted objects
-// and formats ETags of SSE-C / SSE-KMS encrypted objects to
-// be AWS S3 compliant.
-//
-// DecryptETags uses a KMS bulk decryption API, if available, which
-// is more efficient than decrypting ETags sequentially.
+// If an individual size or ETag cannot be converted, the listing keeps
+// the stored value for that field. Errors unsealing object keys still
+// fail the batch.
 func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 	const BatchSize = 250 // We process the objects in batches - 250 is a reasonable default.
 	var (
@@ -121,14 +117,12 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 		N := min(len(objects), BatchSize)
 		batch := objects[:N]
 
-		// We have to decrypt only ETags of SSE-S3 single-part
-		// objects.
-		// Therefore, we remember which objects (there index)
-		// in the current batch are single-part SSE-S3 objects.
+		// Record each single-part SSE-S3 object's position in the key
+		// request so that a skipped ETag cannot shift subsequent keys.
 		metadata = metadata[:0:N]
 		buckets = buckets[:0:N]
 		names = names[:0:N]
-		SSES3SinglePartObjects := make(map[int]bool)
+		keyIndex := make(map[int]int)
 		for i, object := range batch {
 			if kind, ok := crypto.IsEncrypted(object.UserDefined); ok && kind == crypto.S3 && !crypto.IsMultiPart(object.UserDefined) {
 				ETag, err := etag.Parse(object.ETag)
@@ -136,7 +130,7 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 					continue
 				}
 				if ETag.IsEncrypted() {
-					SSES3SinglePartObjects[i] = true
+					keyIndex[i] = len(metadata)
 					metadata = append(metadata, object.UserDefined)
 					buckets = append(buckets, object.Bucket)
 					names = append(names, object.Name)
@@ -144,63 +138,35 @@ func DecryptETags(ctx context.Context, k *kms.KMS, objects []ObjectInfo) error {
 			}
 		}
 
-		// If there are no SSE-S3 single-part objects
-		// we can skip the decryption process. However,
-		// we still have to adjust the size and ETag
-		// of SSE-C and SSE-KMS objects.
-		if len(SSES3SinglePartObjects) == 0 {
-			for i := range batch {
-				size, err := batch[i].GetActualSize()
-				if err != nil {
-					return err
-				}
-				batch[i].Size = size
-
-				if _, ok := crypto.IsEncrypted(batch[i].UserDefined); ok {
-					ETag, err := etag.Parse(batch[i].ETag)
-					if err != nil {
-						return err
-					}
-					batch[i].ETag = ETag.Format().String()
-				}
-			}
-			objects = objects[N:]
-			continue
-		}
-
-		// There is at least one SSE-S3 single-part object.
-		// For all SSE-S3 single-part objects we have to
-		// fetch their decryption keys. We do this using
-		// a Bulk-Decryption API call, if available.
-		keys, err := crypto.S3.UnsealObjectKeys(ctx, k, metadata, buckets, names)
-		if err != nil {
-			return err
-		}
-
-		// Now, we have to decrypt the ETags of SSE-S3 single-part
-		// objects and adjust the size and ETags of all encrypted
-		// objects.
-		for i := range batch {
-			size, err := batch[i].GetActualSize()
+		var keys []crypto.ObjectKey
+		if len(metadata) > 0 {
+			var err error
+			keys, err = crypto.S3.UnsealObjectKeys(ctx, k, metadata, buckets, names)
 			if err != nil {
 				return err
 			}
-			batch[i].Size = size
+		}
 
-			if _, ok := crypto.IsEncrypted(batch[i].UserDefined); ok {
-				ETag, err := etag.Parse(batch[i].ETag)
-				if err != nil {
-					return err
-				}
-				if SSES3SinglePartObjects[i] {
-					ETag, err = etag.Decrypt(keys[0][:], ETag)
-					if err != nil {
-						return err
-					}
-					keys = keys[1:]
-				}
-				batch[i].ETag = ETag.Format().String()
+		for i := range batch {
+			obj := &batch[i]
+			if size, err := obj.GetActualSize(); err == nil {
+				obj.Size = size
 			}
+
+			if _, ok := crypto.IsEncrypted(obj.UserDefined); !ok {
+				continue
+			}
+			tag, err := etag.Parse(obj.ETag)
+			if err != nil {
+				continue
+			}
+			if j, ok := keyIndex[i]; ok {
+				tag, err = etag.Decrypt(keys[j][:], tag)
+				if err != nil {
+					continue
+				}
+			}
+			obj.ETag = tag.Format().String()
 		}
 		objects = objects[N:]
 	}
@@ -260,6 +226,15 @@ func ParseSSECustomerHeader(header http.Header) (key []byte, err error) {
 // This function rotates old to new key.
 func rotateKey(ctx context.Context, oldKey []byte, newKeyID string, newKey []byte, bucket, object string, metadata map[string]string, cryptoCtx kms.Context) error {
 	kind, _ := crypto.IsEncrypted(metadata)
+	return rotateKeyWithTarget(ctx, oldKey, kind, newKeyID, newKey, bucket, object, metadata, cryptoCtx, len(cryptoCtx) > 0)
+}
+
+func rotateKeyWithTarget(ctx context.Context, oldKey []byte, targetKind crypto.Type, newKeyID string, newKey []byte, bucket, object string, metadata map[string]string, cryptoCtx kms.Context, replaceContext bool) error {
+	kind, _ := crypto.IsEncrypted(metadata)
+	if targetKind == nil {
+		targetKind = kind
+	}
+	var objectKey crypto.ObjectKey
 	switch kind {
 	case crypto.S3:
 		if GlobalKMS == nil {
@@ -269,7 +244,7 @@ func rotateKey(ctx context.Context, oldKey []byte, newKeyID string, newKey []byt
 		if err != nil {
 			return err
 		}
-		oldKey, err := GlobalKMS.Decrypt(ctx, &kms.DecryptRequest{
+		unsealKey, err := GlobalKMS.Decrypt(ctx, &kms.DecryptRequest{
 			Name:           keyID,
 			Ciphertext:     kmsKey,
 			AssociatedData: kms.Context{bucket: path.Join(bucket, object)},
@@ -277,66 +252,30 @@ func rotateKey(ctx context.Context, oldKey []byte, newKeyID string, newKey []byt
 		if err != nil {
 			return err
 		}
-		var objectKey crypto.ObjectKey
-		if err = objectKey.Unseal(oldKey, sealedKey, crypto.S3.String(), bucket, object); err != nil {
+		if err = objectKey.Unseal(unsealKey, sealedKey, crypto.S3.String(), bucket, object); err != nil {
 			return err
 		}
-
-		newKey, err := GlobalKMS.GenerateKey(ctx, &kms.GenerateKeyRequest{
-			Name:           GlobalKMS.DefaultKey,
-			AssociatedData: kms.Context{bucket: path.Join(bucket, object)},
-		})
-		if err != nil {
-			return err
-		}
-		sealedKey = objectKey.Seal(newKey.Plaintext, crypto.GenerateIV(rand.Reader), crypto.S3.String(), bucket, object)
-		crypto.S3.CreateMetadata(metadata, newKey.KeyID, newKey.Ciphertext, sealedKey)
-		return nil
 	case crypto.S3KMS:
 		if GlobalKMS == nil {
 			return errKMSNotConfigured
 		}
-		objectKey, err := crypto.S3KMS.UnsealObjectKey(GlobalKMS, metadata, bucket, object)
+		var err error
+		objectKey, err = crypto.S3KMS.UnsealObjectKey(GlobalKMS, metadata, bucket, object)
 		if err != nil {
 			return err
 		}
-
-		if len(cryptoCtx) == 0 {
+		if targetKind == crypto.S3KMS && !replaceContext && len(cryptoCtx) == 0 {
 			_, _, _, cryptoCtx, err = crypto.S3KMS.ParseMetadata(metadata)
 			if err != nil {
 				return err
 			}
 		}
-
-		// If the context does not contain the bucket key
-		// we must add it for key generation. However,
-		// the context must be stored exactly like the
-		// client provided it. Therefore, we create a copy
-		// of the client provided context and add the bucket
-		// key, if not present.
-		kmsCtx := kms.Context{}
-		maps.Copy(kmsCtx, cryptoCtx)
-		if _, ok := kmsCtx[bucket]; !ok {
-			kmsCtx[bucket] = path.Join(bucket, object)
-		}
-		newKey, err := GlobalKMS.GenerateKey(ctx, &kms.GenerateKeyRequest{
-			Name:           newKeyID,
-			AssociatedData: kmsCtx,
-		})
-		if err != nil {
-			return err
-		}
-
-		sealedKey := objectKey.Seal(newKey.Plaintext, crypto.GenerateIV(rand.Reader), crypto.S3KMS.String(), bucket, object)
-		crypto.S3KMS.CreateMetadata(metadata, newKey.KeyID, newKey.Ciphertext, sealedKey, cryptoCtx)
-		return nil
 	case crypto.SSEC:
 		sealedKey, err := crypto.SSEC.ParseMetadata(metadata)
 		if err != nil {
 			return err
 		}
 
-		var objectKey crypto.ObjectKey
 		if err = objectKey.Unseal(oldKey, sealedKey, crypto.SSEC.String(), bucket, object); err != nil {
 			if subtle.ConstantTimeCompare(oldKey, newKey) == 1 {
 				return errInvalidSSEParameters // AWS returns special error for equal but invalid keys.
@@ -352,6 +291,55 @@ func rotateKey(ctx context.Context, oldKey []byte, newKeyID string, newKey []byt
 		return nil
 	default:
 		return errObjectTampered
+	}
+
+	switch targetKind {
+	case crypto.S3:
+		genKey, err := GlobalKMS.GenerateKey(ctx, &kms.GenerateKeyRequest{
+			Name:           GlobalKMS.DefaultKey,
+			AssociatedData: kms.Context{bucket: path.Join(bucket, object)},
+		})
+		if err != nil {
+			return err
+		}
+		delete(metadata, crypto.MetaSealedKeyKMS)
+		delete(metadata, crypto.MetaKeyID)
+		delete(metadata, crypto.MetaDataEncryptionKey)
+		delete(metadata, crypto.MetaContext)
+		sealedKey := objectKey.Seal(genKey.Plaintext, crypto.GenerateIV(rand.Reader), crypto.S3.String(), bucket, object)
+		crypto.S3.CreateMetadata(metadata, genKey.KeyID, genKey.Ciphertext, sealedKey)
+		return nil
+	case crypto.S3KMS:
+		// If the context does not contain the bucket key
+		// we must add it for key generation. However,
+		// the context must be stored exactly like the
+		// client provided it. Therefore, we create a copy
+		// of the client provided context and add the bucket
+		// key, if not present.
+		kmsCtx := kms.Context{}
+		maps.Copy(kmsCtx, cryptoCtx)
+		if _, ok := kmsCtx[bucket]; !ok {
+			kmsCtx[bucket] = path.Join(bucket, object)
+		}
+		genKey, err := GlobalKMS.GenerateKey(ctx, &kms.GenerateKeyRequest{
+			Name:           newKeyID,
+			AssociatedData: kmsCtx,
+		})
+		if err != nil {
+			if errors.Is(err, kes.ErrKeyNotFound) {
+				return errKMSKeyNotFound
+			}
+			return err
+		}
+		delete(metadata, crypto.MetaSealedKeyS3)
+		delete(metadata, crypto.MetaKeyID)
+		delete(metadata, crypto.MetaDataEncryptionKey)
+		delete(metadata, crypto.MetaContext)
+		sealedKey := objectKey.Seal(genKey.Plaintext, crypto.GenerateIV(rand.Reader), crypto.S3KMS.String(), bucket, object)
+		crypto.S3KMS.CreateMetadata(metadata, genKey.KeyID, genKey.Ciphertext, sealedKey, cryptoCtx)
+		return nil
+	default:
+		return errInvalidEncryptionParameters
 	}
 }
 
@@ -437,16 +425,23 @@ func setEncryptionMetadata(r *http.Request, bucket, object string, metadata map[
 		kmsCtx kms.Context
 	)
 	kind, _ := crypto.IsRequested(r.Header)
-	switch kind {
-	case crypto.SSEC:
-		key, err = ParseSSECustomerRequest(r)
-		if err != nil {
-			return err
-		}
-	case crypto.S3KMS:
+	if crypto.S3KMS.IsRequested(r.Header) {
+		kind = crypto.S3KMS
 		keyID, kmsCtx, err = crypto.S3KMS.ParseHTTP(r.Header)
 		if err != nil {
 			return err
+		}
+	} else {
+		switch kind {
+		case crypto.SSEC:
+			key, err = ParseSSECustomerRequest(r)
+			if err != nil {
+				return err
+			}
+		case crypto.S3:
+			if err = crypto.S3.ParseHTTP(r.Header); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = newEncryptMetadata(r.Context(), kind, keyID, key, bucket, object, metadata, kmsCtx)
@@ -470,16 +465,23 @@ func EncryptRequest(content io.Reader, r *http.Request, bucket, object string, m
 		err   error
 	)
 	kind, _ := crypto.IsRequested(r.Header)
-	if kind == crypto.SSEC {
-		key, err = ParseSSECustomerRequest(r)
-		if err != nil {
-			return nil, crypto.ObjectKey{}, err
-		}
-	}
-	if kind == crypto.S3KMS {
+	if crypto.S3KMS.IsRequested(r.Header) {
+		kind = crypto.S3KMS
 		keyID, ctx, err = crypto.S3KMS.ParseHTTP(r.Header)
 		if err != nil {
 			return nil, crypto.ObjectKey{}, err
+		}
+	} else {
+		switch kind {
+		case crypto.SSEC:
+			key, err = ParseSSECustomerRequest(r)
+			if err != nil {
+				return nil, crypto.ObjectKey{}, err
+			}
+		case crypto.S3:
+			if err = crypto.S3.ParseHTTP(r.Header); err != nil {
+				return nil, crypto.ObjectKey{}, err
+			}
 		}
 	}
 	return newEncryptReader(r.Context(), content, kind, keyID, key, bucket, object, metadata, ctx)
@@ -695,13 +697,7 @@ func (d *DecryptBlocksReader) Read(p []byte) (int, error) {
 	var n1 int
 	decPartSize, _ := sio.DecryptedSize(uint64(d.parts[d.partIndex].Size))
 	unreadPartLen := int64(decPartSize) - d.partDecRelOffset
-	if int64(len(p)) < unreadPartLen {
-		n1, err = d.decrypter.Read(p)
-		if err != nil {
-			return 0, err
-		}
-		d.partDecRelOffset += int64(n1)
-	} else {
+	if int64(len(p)) >= unreadPartLen {
 		n1, err = io.ReadFull(d.decrypter, p[:unreadPartLen])
 		if err != nil {
 			return 0, err
@@ -722,15 +718,15 @@ func (d *DecryptBlocksReader) Read(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-
-		n1, err = d.decrypter.Read(p[n1:])
-		if err != nil {
-			return 0, err
-		}
-
-		d.partDecRelOffset += int64(n1)
 	}
-	return len(p), nil
+
+	// Only bytes read from the current part advance its relative offset.
+	n2, err := d.decrypter.Read(p[n1:])
+	if err != nil {
+		return 0, err
+	}
+	d.partDecRelOffset += int64(n2)
+	return n1 + n2, nil
 }
 
 // DecryptedSize returns the size of the object after decryption in bytes.
@@ -809,8 +805,8 @@ func getDecryptedETag(headers http.Header, objInfo ObjectInfo, copySource bool) 
 		key [32]byte
 		err error
 	)
-	// If ETag is contentMD5Sum return it as is.
-	if len(objInfo.ETag) == 32 {
+	// A plain MD5 sum or a shorter, preserved ETag cannot be sealed.
+	if len(objInfo.ETag) <= 32 {
 		return objInfo.ETag
 	}
 
@@ -842,10 +838,12 @@ func getDecryptedETag(headers http.Header, objInfo ObjectInfo, copySource bool) 
 
 // helper to decrypt Etag given object encryption key and encrypted ETag
 func tryDecryptETag(key []byte, encryptedETag string, sses3 bool) string {
-	// ETag for SSE-C or SSE-KMS encrypted objects need not be content MD5Sum.While encrypted
-	// md5sum is stored internally, return just the last 32 bytes of hex-encoded and
-	// encrypted md5sum string for SSE-C
+	// SSE-C and SSE-KMS expose the last 32 bytes of the encoded ETag.
+	// Replicated parts may carry a shorter ETag that must be kept intact.
 	if !sses3 {
+		if len(encryptedETag) <= 32 {
+			return encryptedETag
+		}
 		return encryptedETag[len(encryptedETag)-32:]
 	}
 	var objectKey crypto.ObjectKey
@@ -1000,8 +998,9 @@ func (o *ObjectInfo) EncryptedSize() int64 {
 //
 // DecryptObjectInfo also returns whether the object is encrypted or not.
 func DecryptObjectInfo(info *ObjectInfo, r *http.Request) (encrypted bool, err error) {
-	// Directories are never encrypted.
-	if info.IsDir {
+	// Only unencrypted directory objects can ignore encryption headers.
+	_, encrypted = crypto.IsEncrypted(info.UserDefined)
+	if info.IsDir && !encrypted {
 		return false, nil
 	}
 	if r == nil {
@@ -1018,7 +1017,6 @@ func DecryptObjectInfo(info *ObjectInfo, r *http.Request) (encrypted bool, err e
 		}
 	}
 
-	_, encrypted = crypto.IsEncrypted(info.UserDefined)
 	if !encrypted && crypto.SSEC.IsRequested(headers) && r.Header.Get(xhttp.AmzCopySource) == "" {
 		return false, errInvalidEncryptionParameters
 	}
@@ -1048,7 +1046,7 @@ func DecryptObjectInfo(info *ObjectInfo, r *http.Request) (encrypted bool, err e
 			return encrypted, err
 		}
 
-		if _, ok := crypto.IsEncrypted(info.UserDefined); ok && !crypto.IsMultiPart(info.UserDefined) {
+		if !crypto.IsMultiPart(info.UserDefined) {
 			info.ETag = getDecryptedETag(headers, *info, false)
 		}
 	}
@@ -1148,44 +1146,6 @@ func (o *ObjectInfo) decryptChecksum(h http.Header) ([]byte, error) {
 		data = decrypted
 	}
 	return data, nil
-}
-
-// metadataEncryptFn provides an encryption function for metadata.
-// Will return nil, nil if unencrypted.
-func (o *ObjectInfo) metadataEncryptFn(headers http.Header) (objectMetaEncryptFn, error) {
-	kind, _ := crypto.IsEncrypted(o.UserDefined)
-	switch kind {
-	case crypto.SSEC:
-		if crypto.SSECopy.IsRequested(headers) {
-			key, err := crypto.SSECopy.ParseHTTP(headers)
-			if err != nil {
-				return nil, err
-			}
-			objectEncryptionKey, err := decryptObjectMeta(key[:], o.Bucket, o.Name, o.UserDefined)
-			if err != nil {
-				return nil, err
-			}
-			if len(objectEncryptionKey) == 32 {
-				var key crypto.ObjectKey
-				copy(key[:], objectEncryptionKey)
-				return metadataEncrypter(key), nil
-			}
-			return nil, errors.New("metadataEncryptFn: unexpected key size")
-		}
-	case crypto.S3, crypto.S3KMS:
-		objectEncryptionKey, err := decryptObjectMeta(nil, o.Bucket, o.Name, o.UserDefined)
-		if err != nil {
-			return nil, err
-		}
-		if len(objectEncryptionKey) == 32 {
-			var key crypto.ObjectKey
-			copy(key[:], objectEncryptionKey)
-			return metadataEncrypter(key), nil
-		}
-		return nil, errors.New("metadataEncryptFn: unexpected key size")
-	}
-
-	return nil, nil
 }
 
 // decryptChecksums will attempt to decode checksums and return it/them if set.

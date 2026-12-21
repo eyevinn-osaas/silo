@@ -126,6 +126,9 @@ func (w *metacacheWriter) write(objs ...metaCacheEntry) error {
 		}
 	}
 	for _, o := range objs {
+		if o.listingSet != nil {
+			return errors.New("metacacheWriter: unresolved listing entry")
+		}
 		if len(o.name) == 0 {
 			return errors.New("metacacheWriter: no name provided")
 		}
@@ -170,6 +173,9 @@ func (w *metacacheWriter) stream() (chan<- metaCacheEntry, error) {
 	go func() {
 		defer w.streamWg.Done()
 		for o := range objs {
+			if o.listingSet != nil && w.streamErr == nil {
+				w.streamErr = errors.New("metacacheWriter: unresolved listing entry")
+			}
 			if len(o.name) == 0 || w.streamErr != nil {
 				continue
 			}
@@ -372,24 +378,6 @@ func (r *metacacheReader) next() (metaCacheEntry, error) {
 	}
 	r.err = err
 	return m, err
-}
-
-// next will read one entry from the stream.
-// Generally not recommended for fast operation.
-func (r *metacacheReader) nextEOF() bool {
-	r.checkInit()
-	if r.err != nil {
-		return r.err == io.EOF
-	}
-	if r.current.name != "" {
-		return false
-	}
-	_, err := r.peek()
-	if err != nil {
-		r.err = err
-		return r.err == io.EOF
-	}
-	return false
 }
 
 // forwardTo will forward to the first entry that is >= s.
@@ -609,9 +597,12 @@ func (r *metacacheReader) readFn(fn func(entry metaCacheEntry) bool) error {
 		return r.err
 	}
 	if r.current.name != "" {
-		fn(r.current)
+		more := fn(r.current)
 		r.current.name = ""
 		r.current.metadata = nil
+		if !more {
+			return nil
+		}
 	}
 	for {
 		if more, err := r.mr.ReadBool(); !more {

@@ -22,7 +22,6 @@ import (
 	"context"
 	crand "crypto/rand"
 	"crypto/rsa"
-	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -55,9 +54,9 @@ import (
 	"github.com/minio/minio/internal/dsync"
 	"github.com/minio/minio/internal/grid"
 	"github.com/minio/minio/internal/handlers"
+	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
-	"github.com/minio/minio/internal/kms"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
@@ -736,7 +735,7 @@ func (a adminAPIHandlers) StorageInfoHandler(w http.ResponseWriter, r *http.Requ
 func (a adminAPIHandlers) MetricsHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ServerInfoAdminAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ServerInfoAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -791,7 +790,7 @@ func (a adminAPIHandlers) MetricsHandler(w http.ResponseWriter, r *http.Request)
 
 	enc := json.NewEncoder(w)
 	for n > 0 {
-		var m madmin.RealtimeMetrics
+		var m realtimeMetrics
 		mLocal := collectLocalMetrics(types, collectMetricsOpts{
 			hosts: hostMap,
 			disks: diskMap,
@@ -833,6 +832,9 @@ func (a adminAPIHandlers) MetricsHandler(w http.ResponseWriter, r *http.Request)
 
 		select {
 		case <-ticker.C:
+			if !adminStreamAllowed(r, cred, policy.ServerInfoAdminAction) {
+				return
+			}
 		case <-done:
 			return
 		}
@@ -1286,6 +1288,8 @@ func extractHealInitParams(vars map[string]string, qParams url.Values, r io.Read
 			err = ErrRequestBodyParse
 			return hip, err
 		}
+		// Only internal callers can already hold the namespace lock.
+		hip.hs.NoLock = false
 	}
 
 	err = ErrNone
@@ -1308,15 +1312,34 @@ func extractHealInitParams(vars map[string]string, qParams url.Values, r io.Read
 func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.HealAdminAction)
+	vars := mux.Vars(r)
+	objectAPI, checkBucket := validateAdminBucketScope(ctx, w, r, policy.HealAdminAction, vars[mgmtBucket])
 	if objectAPI == nil {
 		return
 	}
 
-	hip, errCode := extractHealInitParams(mux.Vars(r), r.Form, r.Body)
+	hip, errCode := extractHealInitParams(vars, r.Form, r.Body)
 	if errCode != ErrNone {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(errCode), r.URL)
 		return
+	}
+
+	// A site-wide heal is all or nothing. Use the same bucket list for
+	// authorization and traversal, even if new buckets appear after launch.
+	var buckets []BucketInfo
+	if hip.bucket == "" {
+		var err error
+		buckets, err = objectAPI.ListBuckets(ctx, BucketOptions{})
+		if err != nil {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+			return
+		}
+		for _, bi := range buckets {
+			if code := checkBucket(bi.Name); code != ErrNone {
+				writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+		}
 	}
 
 	// Analyze the heal token and route the request accordingly
@@ -1447,7 +1470,7 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 			respCh <- hr
 		}()
 	case hip.clientToken == "":
-		nh := newHealSequence(GlobalContext, hip.bucket, hip.objPrefix, handlers.GetSourceIP(r), hip.hs, hip.forceStart)
+		nh := newHealSequence(GlobalContext, hip.bucket, hip.objPrefix, handlers.GetSourceIP(r), hip.hs, hip.forceStart, buckets)
 		go func() {
 			respBytes, apiErr, errMsg := globalAllHealState.LaunchNewHealSequence(nh, objectAPI)
 			hr := healResp{respBytes, apiErr, errMsg}
@@ -1597,11 +1620,12 @@ func (a adminAPIHandlers) ClientDevNull(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancel := context.WithTimeout(ctx, madmin.MaxClientPerfTimeout)
 	defer cancel()
+	body := requestBodyStream(r)
 	totalRx := int64(0)
 	connectTime := time.Now()
 	for {
-		n, err := io.CopyN(xioutil.Discard, r.Body, 128*humanize.KiByte)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		n, err := io.CopyN(xioutil.Discard, body, 128*humanize.KiByte)
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF && err != hash.ErrIncompleteBody {
 			// would mean the network is not stable. Logging here will help in debugging network issues.
 			if time.Since(connectTime) < (globalNetPerfMinDuration - time.Second) {
 				adminLogIf(ctx, err)
@@ -1668,45 +1692,71 @@ func (a adminAPIHandlers) NetperfHandler(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-func isAllowedRWAccess(r *http.Request, cred auth.Credentials, bucketName string) (rd, wr bool) {
-	owner := cred.AccessKey == globalActiveCred.AccessKey
-
-	// Set prefix value for "s3:prefix" policy conditionals.
-	r.Header.Set("prefix", "")
-
-	// Set delimiter value for "s3:delimiter" policy conditionals.
-	r.Header.Set("delimiter", SlashSeparator)
-
-	isAllowedAccess := func(bucketName string) (rd, wr bool) {
-		if globalIAMSys.IsAllowed(policy.Args{
+// checkSpeedTestBucket checks the caller's data permissions before any
+// workers start or cleanup is scheduled.
+func checkSpeedTestBucket(ctx context.Context, r *http.Request, cred auth.Credentials, bucket, prefix string, noClear bool) APIError {
+	allowed := func(bucket, object string, action policy.Action) bool {
+		return globalIAMSys.IsAllowed(policy.Args{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
-			Action:          policy.GetObjectAction,
-			BucketName:      bucketName,
+			Action:          action,
+			BucketName:      bucket,
+			ObjectName:      object,
 			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
+			IsOwner:         cred.AccessKey == globalActiveCred.AccessKey,
 			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			wr = true
-		}
-
-		return rd, wr
+		})
 	}
-	return isAllowedAccess(bucketName)
+
+	// Preserve the existing temporary bucket check when root access is off.
+	if !globalAPIConfig.permitRootAccess() {
+		r.Header.Set("prefix", "")
+		r.Header.Set("delimiter", SlashSeparator)
+		if !allowed(globalObjectPerfBucket, "", policy.GetObjectAction) || !allowed(globalObjectPerfBucket, "", policy.PutObjectAction) {
+			return APIError{
+				Code:           "XMinioSpeedtestInsufficientPermissions",
+				Description:    fmt.Sprintf("%s does not have read and write access to '%s' bucket", cred.AccessKey, globalObjectPerfBucket),
+				HTTPStatusCode: http.StatusForbidden,
+			}
+		}
+	}
+	if bucket == "" {
+		return noError
+	}
+	if strings.HasSuffix(bucket, SlashSeparator) || isReservedOrInvalidBucket(bucket, false) {
+		return errorCodes.ToAPIErr(ErrInvalidBucketName)
+	}
+
+	// Workers may use the server's client. Check the caller on the run's
+	// own prefix even when root access is enabled.
+	actions := []policy.Action{policy.GetObjectAction, policy.PutObjectAction}
+	if !noClear {
+		actions = append(actions, policy.DeleteObjectAction)
+	}
+	for _, action := range actions {
+		if !allowed(bucket, prefix, action) {
+			return APIError{
+				Code:           "XMinioSpeedtestInsufficientPermissions",
+				Description:    fmt.Sprintf("%s is not allowed to perform '%s' on '%s' bucket", cred.AccessKey, action, bucket),
+				HTTPStatusCode: http.StatusForbidden,
+			}
+		}
+	}
+	if noClear {
+		return noError
+	}
+
+	// Prefix cleanup removes all versions without checking per-object retention.
+	retention, err := globalBucketObjectLockSys.Get(bucket)
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	if retention.LockEnabled {
+		apiErr := errorCodes.ToAPIErr(ErrInvalidArgument)
+		apiErr.Description = "Use 'noclear' to keep speed test objects in buckets with Object Lock enabled"
+		return apiErr
+	}
+	return noError
 }
 
 // ObjectSpeedTestHandler - reports maximum speed of a cluster by performing PUT and
@@ -1722,19 +1772,6 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if !globalAPIConfig.permitRootAccess() {
-		rd, wr := isAllowedRWAccess(r, creds, globalObjectPerfBucket)
-		if !rd || !wr {
-			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, AdminError{
-				Code: "XMinioSpeedtestInsufficientPermissions",
-				Message: fmt.Sprintf("%s does not have read and write access to '%s' bucket", creds.AccessKey,
-					globalObjectPerfBucket),
-				StatusCode: http.StatusForbidden,
-			}), r.URL)
-			return
-		}
-	}
-
 	sizeStr := r.Form.Get(peerRESTSize)
 	durationStr := r.Form.Get(peerRESTDuration)
 	concurrentStr := r.Form.Get(peerRESTConcurrent)
@@ -1744,6 +1781,16 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 	noClear := r.Form.Get("noclear") == "true"
 	enableSha256 := r.Form.Get("enableSha256") == "true"
 	enableMultipart := r.Form.Get("enableMultipart") == "true"
+
+	var runID string
+	if customBucket != "" {
+		runID = mustGetUUID()
+	}
+	prefix := speedTestPrefix(runID)
+	if apiErr := checkSpeedTestBucket(ctx, r, creds, customBucket, prefix, noClear); apiErr.Code != "" {
+		writeErrorResponseJSON(ctx, w, apiErr, r.URL)
+		return
+	}
 
 	size, err := strconv.Atoi(sizeStr)
 	if err != nil {
@@ -1758,6 +1805,11 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 	duration, err := time.ParseDuration(durationStr)
 	if err != nil {
 		duration = time.Second * 10
+	}
+
+	if err := validateSpeedTestParams(size, concurrent, duration); err != nil {
+		writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminInvalidArgument), err.Error(), r.URL)
+		return
 	}
 
 	storageInfo := objectAPI.StorageInfo(ctx, false)
@@ -1791,7 +1843,7 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 	}
 
 	if !noClear {
-		defer objectAPI.DeleteObject(ctx, customBucket, speedTest+SlashSeparator, ObjectOptions{
+		defer objectAPI.DeleteObject(ctx, customBucket, prefix, ObjectOptions{
 			DeletePrefix: true,
 		})
 	}
@@ -1816,6 +1868,7 @@ func (a adminAPIHandlers) ObjectSpeedTestHandler(w http.ResponseWriter, r *http.
 		autotune:         autotune,
 		storageClass:     storageClass,
 		bucketName:       customBucket,
+		runID:            runID,
 		enableSha256:     enableSha256,
 		enableMultipart:  enableMultipart,
 		creds:            creds,
@@ -1874,8 +1927,7 @@ func makeObjectPerfBucket(ctx context.Context, objectAPI ObjectLayer, bucketName
 
 func deleteObjectPerfBucket(objectAPI ObjectLayer) {
 	objectAPI.DeleteBucket(context.Background(), globalObjectPerfBucket, DeleteBucketOptions{
-		Force:      true,
-		SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
+		Force: true,
 	})
 }
 
@@ -1913,15 +1965,6 @@ func (a adminAPIHandlers) DriveSpeedtestHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// Freeze all incoming S3 API calls before running speedtest.
-	globalNotificationSys.ServiceFreeze(ctx, true)
-
-	// Unfreeze as soon as request context is canceled or when the function returns.
-	go func() {
-		<-ctx.Done()
-		globalNotificationSys.ServiceFreeze(ctx, false)
-	}()
-
 	serial := r.Form.Get("serial") == "true"
 	blockSizeStr := r.Form.Get("blocksize")
 	fileSizeStr := r.Form.Get("filesize")
@@ -1941,6 +1984,20 @@ func (a adminAPIHandlers) DriveSpeedtestHandler(w http.ResponseWriter, r *http.R
 		BlockSize: blockSize,
 		FileSize:  fileSize,
 	}
+
+	if err := validateDriveSpeedTestOpts(opts); err != nil {
+		writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminInvalidArgument), err.Error(), r.URL)
+		return
+	}
+
+	// Freeze all incoming S3 API calls before running speedtest.
+	globalNotificationSys.ServiceFreeze(ctx, true)
+
+	// Unfreeze as soon as request context is canceled or when the function returns.
+	go func() {
+		<-ctx.Done()
+		globalNotificationSys.ServiceFreeze(ctx, false)
+	}()
 
 	keepAliveTicker := time.NewTicker(500 * time.Millisecond)
 	defer keepAliveTicker.Stop()
@@ -2032,7 +2089,7 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Validate request signature.
-	_, adminAPIErr := checkAdminRequestAuth(ctx, r, policy.TraceAdminAction, "")
+	cred, adminAPIErr := checkAdminRequestAuth(ctx, r, policy.TraceAdminAction, "")
 	if adminAPIErr != ErrNone {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(adminAPIErr), r.URL)
 		return
@@ -2085,6 +2142,9 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 				xhttp.Flush(w)
 			}
 		case <-keepAliveTicker.C:
+			if !adminStreamAllowed(r, cred, policy.TraceAdminAction) {
+				return
+			}
 			if len(traceCh) > 0 {
 				continue
 			}
@@ -2101,7 +2161,7 @@ func (a adminAPIHandlers) TraceHandler(w http.ResponseWriter, r *http.Request) {
 // The ConsoleLogHandler handler sends console logs to the connected HTTP client.
 func (a adminAPIHandlers) ConsoleLogHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ConsoleLogAdminAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ConsoleLogAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -2186,6 +2246,9 @@ func (a adminAPIHandlers) ConsoleLogHandler(w http.ResponseWriter, r *http.Reque
 				xhttp.Flush(w)
 			}
 		case <-keepAliveTicker.C:
+			if !adminStreamAllowed(r, cred, policy.ConsoleLogAdminAction) {
+				return
+			}
 			if len(logCh) > 0 {
 				continue
 			}
@@ -2201,25 +2264,7 @@ func (a adminAPIHandlers) ConsoleLogHandler(w http.ResponseWriter, r *http.Reque
 
 // KMSCreateKeyHandler - POST /minio/admin/v3/kms/key/create?key-id=<master-key-id>
 func (a adminAPIHandlers) KMSCreateKeyHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.KMSCreateKeyAdminAction)
-	if objectAPI == nil {
-		return
-	}
-
-	if GlobalKMS == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrKMSNotConfigured), r.URL)
-		return
-	}
-
-	if err := GlobalKMS.CreateKey(ctx, &kms.CreateKeyRequest{
-		Name: r.Form.Get("key-id"),
-	}); err != nil {
-		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-		return
-	}
-	writeSuccessResponseHeadersOnly(w)
+	createKMSKey(r.Context(), w, r, policy.KMSCreateKeyAdminAction)
 }
 
 // KMSStatusHandler - GET /minio/admin/v3/kms/status
@@ -2251,78 +2296,7 @@ func (a adminAPIHandlers) KMSStatusHandler(w http.ResponseWriter, r *http.Reques
 
 // KMSKeyStatusHandler - GET /minio/admin/v3/kms/key/status?key-id=<master-key-id>
 func (a adminAPIHandlers) KMSKeyStatusHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.KMSKeyStatusAdminAction)
-	if objectAPI == nil {
-		return
-	}
-
-	if GlobalKMS == nil {
-		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrKMSNotConfigured), r.URL)
-		return
-	}
-
-	keyID := r.Form.Get("key-id")
-	if keyID == "" {
-		keyID = GlobalKMS.DefaultKey
-	}
-	response := madmin.KMSKeyStatus{
-		KeyID: keyID,
-	}
-
-	kmsContext := kms.Context{"MinIO admin API": "KMSKeyStatusHandler"} // Context for a test key operation
-	// 1. Generate a new key using the KMS.
-	key, err := GlobalKMS.GenerateKey(ctx, &kms.GenerateKeyRequest{
-		Name:           keyID,
-		AssociatedData: kmsContext,
-	})
-	if err != nil {
-		response.EncryptionErr = err.Error()
-		resp, err := json.Marshal(response)
-		if err != nil {
-			writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInternalError), err.Error(), r.URL)
-			return
-		}
-		writeSuccessResponseJSON(w, resp)
-		return
-	}
-
-	// 2. Verify that we can indeed decrypt the (encrypted) key
-	decryptedKey, err := GlobalKMS.Decrypt(ctx, &kms.DecryptRequest{
-		Name:           key.KeyID,
-		Ciphertext:     key.Ciphertext,
-		AssociatedData: kmsContext,
-	})
-	if err != nil {
-		response.DecryptionErr = err.Error()
-		resp, err := json.Marshal(response)
-		if err != nil {
-			writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInternalError), err.Error(), r.URL)
-			return
-		}
-		writeSuccessResponseJSON(w, resp)
-		return
-	}
-
-	// 3. Compare generated key with decrypted key
-	if subtle.ConstantTimeCompare(key.Plaintext, decryptedKey) != 1 {
-		response.DecryptionErr = "The generated and the decrypted data key do not match"
-		resp, err := json.Marshal(response)
-		if err != nil {
-			writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInternalError), err.Error(), r.URL)
-			return
-		}
-		writeSuccessResponseJSON(w, resp)
-		return
-	}
-
-	resp, err := json.Marshal(response)
-	if err != nil {
-		writeCustomErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInternalError), err.Error(), r.URL)
-		return
-	}
-	writeSuccessResponseJSON(w, resp)
+	getKMSKeyStatus(r.Context(), w, r, policy.KMSKeyStatusAdminAction)
 }
 
 func getPoolsInfo(ctx context.Context, allDisks []madmin.Disk) (map[int]map[int]madmin.ErasureSetInfo, error) {
@@ -2675,7 +2649,7 @@ func fetchHealthInfo(healthCtx context.Context, objectAPI ObjectLayer, query *ur
 	// collect all realtime metrics except disk
 	// disk metrics are already included under drive info of each server
 	getRealtimeMetrics := func() *madmin.RealtimeMetrics {
-		var m madmin.RealtimeMetrics
+		var m realtimeMetrics
 		types := madmin.MetricsAll &^ madmin.MetricsDisk
 		mLocal := collectLocalMetrics(types, collectMetricsOpts{})
 		m.Merge(&mLocal)
@@ -2690,7 +2664,8 @@ func fetchHealthInfo(healthCtx context.Context, objectAPI ObjectLayer, query *ur
 			m.ByHost[anonAddr(host)] = metrics
 			delete(m.ByHost, host)
 		}
-		return &m
+		legacy := m.legacy()
+		return &legacy
 	}
 
 	anonymizeCmdLine := func(cmdLine string) string {

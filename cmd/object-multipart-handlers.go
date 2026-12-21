@@ -25,7 +25,6 @@ import (
 	"maps"
 	"net/http"
 	"net/textproto"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -170,18 +169,28 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
 	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
+
+	if s3Error := authorizeUploadTags(ctx, r, bucket, object, "", requestTags); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
 	}
 
-	// A validated raw SSE-C replica upload carries source ciphertext in every
-	// part; the destination must not add its own encryption or compression.
-	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
+	if crypto.SSECopy.IsRequested(r.Header) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
+
+	// A raw SSE-C replica carries source ciphertext in every part.
+	rawSSECReplica, err := isRawSSECReplica(r.Header, replicaTrusted)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
 
 	if !rawSSECReplica {
 		// Check if bucket encryption is enabled
@@ -203,11 +212,6 @@ func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r 
 	encMetadata := map[string]string{}
 
 	if crypto.Requested(r.Header) {
-		if crypto.SSECopy.IsRequested(r.Header) {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
-			return
-		}
-
 		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
@@ -394,24 +398,17 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
+	cpSrcPath, vid := parseCopySource(r)
+	ctx, r = withCopySourceVersion(ctx, r, vid)
+
 	if s3Error := checkRequestAuthType(ctx, r, policy.PutObjectAction, dstBucket, dstObject); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
 
-	// Read escaped copy source path to check for parameters.
-	cpSrcPath := r.Header.Get(xhttp.AmzCopySource)
-	var vid string
-	if u, err := url.Parse(cpSrcPath); err == nil {
-		vid = strings.TrimSpace(u.Query().Get(xhttp.VersionID))
-		// Note that url.Parse does the unescaping
-		cpSrcPath = u.Path
-	}
-
 	srcBucket, srcObject := path2BucketObject(cpSrcPath)
-	// If source object is empty or bucket is empty, reply back invalid copy source.
-	if srcObject == "" || srcBucket == "" {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidCopySource), r.URL)
+	if s3Error := checkCopySource(srcBucket, srcObject); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
 
@@ -427,20 +424,42 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
-	if s3Error := checkRequestAuthType(ctx, r, policy.GetObjectAction, srcBucket, srcObject); s3Error != ErrNone {
+	if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+		return authorizeVersionedRequestWithPotentialTags(ctx, r, policy.GetObjectAction, vid)
+	}); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	if hasReplicaStatus(r.Header) &&
-		!replicationPermissionAllowed(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
+	uploadID := r.Form.Get(xhttp.UploadID)
+	var mi MultipartInfo
+	remoteCopy := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
+	if remoteCopy && hasReplicaStatus(r.Header) {
+		// The remote upload has no local version or tags. Require a signed
+		// destination grant, then strip the controls and forward an ordinary part.
+		if !signedReplicationPeer(ctx, r) ||
+			authorizeTargetWithTags(ctx, r, policy.ReplicateObjectAction, dstBucket, dstObject, "", "", nil) != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
+	}
+	checkReplication := !remoteCopy && (hasReplicaStatus(r.Header) || hasReplicationMarker(r.Header))
+	if checkReplication {
+		// Check the destination before opening the source reader, which
+		// may itself hold a read lock on the same object.
+		mi, err = objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, ObjectOptions{})
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if _, code := authorizeMultipartReplication(ctx, r, dstBucket, dstObject, mi, objectAPI.GetObjectInfo); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 	if hasReplicationRequestHeaders(r.Header) {
 		ctx, r = applyReplicationTrust(ctx, r, false, false)
 	}
 
-	uploadID := r.Form.Get(xhttp.UploadID)
 	partIDString := r.Form.Get(xhttp.PartNumber)
 
 	partID, err := strconv.Atoi(partIDString)
@@ -491,7 +510,15 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		}
 	}
 
+	var storedSrcTags *string
 	checkCopyPartPrecondFn := func(o ObjectInfo) bool {
+		storedSrcTags = &o.UserTags
+		if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+			return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, o.UserTags)
+		}); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return true
+		}
 		if _, err := DecryptObjectInfo(&o, r); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return true
@@ -513,6 +540,20 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		if isErrPreconditionFailed(err) {
 			return
 		}
+		var s3Error APIErrorCode
+		if storedSrcTags != nil {
+			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+				return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, *storedSrcTags)
+			})
+		} else {
+			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+				return authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, vid, err)
+			})
+		}
+		if s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
+		}
 		if globalBucketVersioningSys.PrefixEnabled(srcBucket, srcObject) && gr != nil {
 			// Versioning enabled quite possibly object is deleted might be delete-marker
 			// if present set the headers, no idea why AWS S3 sets these headers.
@@ -521,19 +562,25 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 				w.Header()[xhttp.AmzDeleteMarker] = []string{strconv.FormatBool(gr.ObjInfo.DeleteMarker)}
 			}
 		}
+		reqInfo := logger.GetReqInfo(ctx)
+		reqInfo.BucketName = srcBucket
+		reqInfo.ObjectName = srcObject
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 	defer gr.Close()
 	srcInfo := gr.ObjInfo
+	if storedSrcTags == nil {
+		if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+			return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, srcInfo.UserTags)
+		}); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
+		}
+	}
 
 	actualPartSize, err := srcInfo.GetActualSize()
 	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-
-	if err := enforceBucketQuotaHard(ctx, dstBucket, actualPartSize); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -551,13 +598,19 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 		return
 	}
 
+	// A ranged copy writes only the selected bytes to the destination.
+	if err := enforceBucketQuotaHard(ctx, dstBucket, length); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
 	// maximum copy size for multipart objects in a single operation
 	if isMaxObjectSize(length) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
 	}
 
-	if isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI) {
+	if remoteCopy {
 		var dstRecords []dns.SrvRecord
 		dstRecords, err = globalDNSConfig.Get(dstBucket)
 		if err != nil {
@@ -603,10 +656,16 @@ func (api objectAPIHandlers) CopyObjectPartHandler(w http.ResponseWriter, r *htt
 	var reader io.Reader = etag.NewReader(ctx, gr, nil, nil)
 	var checksumReader *hash.Reader
 
-	mi, err := objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, dstOpts)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
+	if !checkReplication {
+		mi, err = objectAPI.GetMultipartInfo(ctx, dstBucket, dstObject, uploadID, dstOpts)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if isReplicaUpload(mi.UserDefined) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
 	}
 	if _, ok := multipartChecksumType(mi.UserDefined); ok {
 		checksumReader, err = hash.NewReader(ctx, reader, length, "", "", actualPartSize)
@@ -788,10 +847,14 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}
+			if size < 0 {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidArgument), r.URL)
+				return
+			}
 		}
 	}
 
-	if size == -1 {
+	if size < 0 {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL)
 		return
 	}
@@ -881,13 +944,12 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	trustedReplication, _, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	trustedReplication, trustErr := authorizeMultipartReplication(ctx, r, bucket, object, mi, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
 	}
-	storedReplica := mi.UserDefined[xhttp.AmzBucketReplicationStatus] == replication.Replica.String()
-	replicaTrusted := trustedReplication && storedReplica
+	replicaTrusted := trustedReplication && isReplicaUpload(mi.UserDefined)
 	if hasReplicationRequestHeaders(r.Header) {
 		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
 	}
@@ -1092,6 +1154,27 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	writeSuccessResponseHeadersOnly(w)
 }
 
+// validateCompletePartNumbers enforces the same bounds as part uploads.
+// Strict ordering limits the list to globalMaxPartID entries while allowing
+// gaps and a first part other than 1.
+func validateCompletePartNumbers(parts []CompletePart) APIErrorCode {
+	if len(parts) == 0 {
+		return ErrMissingPart
+	}
+	for i := range parts {
+		n := parts[i].PartNumber
+		switch {
+		case n <= 0:
+			return ErrInvalidPart
+		case isMaxPartID(n):
+			return ErrInvalidMaxParts
+		case i > 0 && n <= parts[i-1].PartNumber:
+			return ErrInvalidPartOrder
+		}
+	}
+	return ErrNone
+}
+
 // CompleteMultipartUploadHandler - Complete multipart upload.
 func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "CompleteMultipartUpload")
@@ -1116,17 +1199,28 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	trustedReplication, replicaTrusted, trustErr := evaluateReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
-	if trustErr != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
-		return
-	}
-	if hasReplicationRequestHeaders(r.Header) {
-		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, replicaTrusted)
-	}
 
 	// Get upload id.
 	uploadID, _, _, _, s3Error := getObjectResources(r.Form)
+	if s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
+	}
+
+	var trustedReplication bool
+	var replicationVersionID string
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		s3Error = authorizeMirrorReplay(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	} else if hasReplicationRequestHeaders(r.Header) {
+		mi, err := objectAPI.GetMultipartInfo(ctx, bucket, object, uploadID, ObjectOptions{NoAuditLog: true})
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		replicationVersionID = mi.replicationVersionID
+		trustedReplication, s3Error = authorizeMultipartReplication(ctx, r, bucket, object, mi, objectAPI.GetObjectInfo)
+		ctx, r = applyReplicationTrust(ctx, r, trustedReplication, trustedReplication && isReplicaUpload(mi.UserDefined))
+	}
 	if s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
@@ -1143,20 +1237,9 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	if len(complMultipartUpload.Parts) == 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingPart), r.URL)
+	if s3Error := validateCompletePartNumbers(complMultipartUpload.Parts); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
-	}
-
-	// The parts list must be strictly increasing by part number. Gaps are
-	// allowed, repeats are not - sort.SliceIsSorted() with a '<' predicate
-	// considers equal neighbors sorted, so it is checked explicitly here,
-	// before anything is assembled into the target object.
-	for i := 1; i < len(complMultipartUpload.Parts); i++ {
-		if complMultipartUpload.Parts[i-1].PartNumber >= complMultipartUpload.Parts[i].PartNumber {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidPartOrder), r.URL)
-			return
-		}
 	}
 
 	// Reject retention or governance headers if set, CompleteMultipartUpload spec
@@ -1191,14 +1274,16 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 	}
 	opts.Versioned = versioned
 	opts.VersionSuspended = suspended
-	// A replicated multipart completion carries the internal replication marker
-	// (the sender does not re-assert REPLICA status on Complete, so this is keyed
-	// on trusted replication, matching completeMultipartOpts). The object layer
-	// re-orders the Object Lock it carries against the destination version read
-	// under the write lock, but only for an SSE-C upload -- the scope this issue
-	// enables -- so a marker-only non-SSE-C completion keeps ordinary write
-	// semantics (issue #120).
-	opts.ReplicaLockReconcile = trustedReplication
+	opts.checkMultipartQuota = enforceBucketQuotaHard
+	opts.rejectReplicaUpload = !trustedReplication
+	// Recheck the same destination tags used for replica reconciliation
+	// under the object write lock, before committing the parts.
+	if trustedReplication {
+		opts.enableReplicaLockReconcile(ctx, r, bucket, object)
+		opts.SetEvalMetadataFn(func(oi *ObjectInfo, readErr error) (ReplicateDecision, error) {
+			return ReplicateDecision{}, recheckReplicationPermission(ctx, r, policy.ReplicateObjectAction, bucket, object, replicationVersionID, *oi, readErr)
+		})
+	}
 
 	// First, we compute the ETag of the multipart object.
 	// The ETag of a multi-part object is always:
@@ -1240,18 +1325,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 		return
 	}
 
-	opts.EncryptFn, err = objInfo.metadataEncryptFn(r.Header)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	if r.Header.Get(xMinIOExtract) == "true" && HasSuffix(object, archiveExt) {
-		opts := ObjectOptions{VersionID: objInfo.VersionID, MTime: objInfo.ModTime}
-		if _, err := updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, object, opts); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-	}
+	cacheUploadedZIPIndex(ctx, objectAPI, r.Header, &objInfo)
 
 	setPutObjHeaders(w, objInfo, false, r.Header)
 	if dsc := mustReplicate(ctx, bucket, object, objInfo.getMustReplicateOptions(replication.ObjectReplicationType, opts)); dsc.ReplicateAny() {
@@ -1273,6 +1347,7 @@ func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWrite
 
 	// Notify object created event.
 	evt := eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedCompleteMultipartUpload,
 		BucketName:   bucket,
 		Object:       objInfo,

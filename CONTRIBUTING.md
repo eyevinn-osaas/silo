@@ -53,6 +53,13 @@ Before opening a pull request:
 - Explain any preserved `MINIO_*`, `minio_*`, `x-minio-*`, `/minio/*`,
   `.minio.sys`, ARN, module/import-path, or serialized compatibility name.
 
+The normal test suite exercises disk mutation lifetime, rollback ownership,
+generation ordering, read quorum, and cross-pool recovery. Run these cases
+with the race detector when changing storage, locking or cancellation. A
+timeout still does not prove that a write did not commit. The disk-side
+manifest comparison requires upgraded peers. These regressions do not prove
+distributed consensus or repair previously inconsistent objects.
+
 ### Commit changes
 
 After verification, commit your changes with a concise message and a DCO
@@ -79,13 +86,14 @@ documentation is owned by the separate
 
 ## Contributor recognition
 
-Every human issue or pull-request author is recognized in [CONTRIBUTORS.md](CONTRIBUTORS.md),
-including open issues, draft PRs, and PRs closed without merging. Merged fixes,
-adopted proposals, and reports that lead to fixes receive greater prominence;
-first participation guides the remaining order. Work incorporated through a
-later PR retains credit without changing the original PR's recorded status.
-Security disclosures are credited with the reporter's agreement. DCO sign-off
-applies to code commits, not to opening an issue.
+The [community roll](CONTRIBUTORS.md) recognizes commits and co-authorship,
+issues, PRs in every state, reviews, discussions, and security disclosures
+credited with the reporter's agreement. Private PRs count towards the same
+roll. The public record keeps private collaboration details confidential.
+Work adopted later retains its authorship and the original PR status.
+Each contributor can find, claim and download their numbered card on the
+[contributor page](https://silo.pgsty.com/about/contributors/).
+DCO sign-off applies to code commits.
 
 ## Licensing of Contributions
 
@@ -151,8 +159,11 @@ license grant to SILO or upstream MinIO maintainers is required.
 
 ### How does Silo manage dependencies?
 
-Silo uses Go modules. Preserve the compatibility module and import paths in
-`go.mod`; downstream forks are selected with explicit `replace` directives.
+Silo uses Go modules. Shared packages in `github.com/pgsty/silo-pkg/v3` are
+required and imported directly under their own module path, upstream
+`github.com/minio/minio-go/v7` is pinned to a verified commit, and Console
+(`github.com/minio/console`) and MC (`github.com/minio/mc`) are selected with
+explicit `replace` directives in `go.mod`.
 
 - Run `go get foo/bar` in the source folder to add the dependency to `go.mod` file.
 

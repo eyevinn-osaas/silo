@@ -28,10 +28,26 @@ import (
 	"github.com/minio/minio/internal/amztime"
 	"github.com/minio/minio/internal/auth"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
+	"github.com/minio/minio/internal/bucket/versioning"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
+
+// checkBucketDeleteMetadata loads bucket versioning and Object Lock configs
+// fail-closed so delete handlers never fall back to unversioned/unlocked
+// defaults when bucket metadata cannot be read.
+func checkBucketDeleteMetadata(bucketName string) (*versioning.Versioning, objectlock.Retention, error) {
+	vc, err := globalBucketVersioningSys.Get(bucketName)
+	if err != nil {
+		return nil, objectlock.Retention{}, err
+	}
+	rcfg, err := globalBucketObjectLockSys.Get(bucketName)
+	if err != nil {
+		return nil, objectlock.Retention{}, err
+	}
+	return vc, rcfg, nil
+}
 
 // BucketObjectLockSys - map of bucket and retention configuration.
 type BucketObjectLockSys struct{}
@@ -51,30 +67,31 @@ func (sys *BucketObjectLockSys) Get(bucketName string) (r objectlock.Retention, 
 	return config.ToRetention(), nil
 }
 
-// enforceRetentionForDeletion checks if it is appropriate to remove an
-// object according to locking configuration when this is lifecycle/ bucket quota asking.
-func enforceRetentionForDeletion(ctx context.Context, objInfo ObjectInfo) (locked bool) {
+// isObjectInfoLocked reports whether objInfo is protected by an active legal
+// hold or an unexpired retention (failing closed on NTP clock errors or
+// RetainUntilDate == now).
+func isObjectInfoLocked(ctx context.Context, objInfo ObjectInfo) bool {
 	if objInfo.DeleteMarker {
 		return false
 	}
-
-	lhold := objectlock.GetObjectLegalHoldMeta(objInfo.UserDefined)
-	if lhold.Status.Valid() && lhold.Status == objectlock.LegalHoldOn {
+	if lhold := objectlock.GetObjectLegalHoldMeta(objInfo.UserDefined); lhold.Status.Valid() && lhold.Status == objectlock.LegalHoldOn {
 		return true
 	}
-
-	ret := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
-	if ret.Mode.Valid() && (ret.Mode == objectlock.RetCompliance || ret.Mode == objectlock.RetGovernance) {
+	if ret := objectlock.GetObjectRetentionMeta(objInfo.UserDefined); ret.Mode.Valid() && (ret.Mode == objectlock.RetCompliance || ret.Mode == objectlock.RetGovernance) {
 		t, err := objectlock.UTCNowNTP()
 		if err != nil {
 			internalLogIf(ctx, err, logger.WarningKind)
 			return true
 		}
-		if ret.RetainUntilDate.After(t) {
-			return true
-		}
+		return !ret.RetainUntilDate.Before(t)
 	}
 	return false
+}
+
+// enforceRetentionForDeletion checks if it is appropriate to remove an
+// object according to locking configuration when this is lifecycle/ bucket quota asking.
+func enforceRetentionForDeletion(ctx context.Context, objInfo ObjectInfo) (locked bool) {
+	return isObjectInfoLocked(ctx, objInfo)
 }
 
 // enforceRetentionBypassForDelete enforces whether an existing object under governance can be deleted
@@ -164,6 +181,33 @@ func enforceRetentionBypassForDelete(ctx context.Context, r *http.Request, bucke
 	return nil
 }
 
+// remainingRetentionDays rounds a partial day up. Removals and expired
+// retention have no remaining days.
+func remainingRetentionDays(retainUntil, now time.Time) int {
+	if retainUntil.IsZero() || !retainUntil.After(now) {
+		return 0
+	}
+	// Time.Sub saturates after about 292 years. Count seconds instead so
+	// maximum-retention policies also apply to distant RFC3339 dates.
+	seconds := retainUntil.Unix() - now.Unix()
+	days := int(seconds / 86400)
+	if seconds%86400 != 0 || retainUntil.Nanosecond() > now.Nanosecond() {
+		days++
+	}
+	return days
+}
+
+// Use the Object Lock clock for both header and XML retention requests.
+func setRemainingRetentionDays(conditions map[string][]string, retainUntil time.Time) error {
+	now, err := objectlock.UTCNowNTP()
+	if err != nil {
+		return err
+	}
+	days := remainingRetentionDays(retainUntil, now)
+	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(days)}
+	return nil
+}
+
 // isRetentionActionAllowed evaluates action for a PutObjectRetention request
 // with the object-lock condition keys derived from the requested retention.
 // The keys come from the request, not from the stored version, so the
@@ -172,28 +216,12 @@ func isRetentionActionAllowed(action policy.Action, bucket, object string, objRe
 	if cred.AccessKey == "" {
 		return false
 	}
-	t, err := objectlock.UTCNowNTP()
-	if err != nil {
-		return false
-	}
 	conditions := getConditionValues(r, "", cred)
 	conditions["object-lock-mode"] = []string{string(objRetention.Mode)}
 	conditions["object-lock-retain-until-date"] = []string{objRetention.RetainUntilDate.UTC().Format(time.RFC3339)}
-	// Relative days from now, for "object-lock-remaining-retention-days".
-	// Clearing retention (<Retention/>) has a zero RetainUntilDate, which must
-	// evaluate as 0 remaining days rather than a large positive math.Abs delta
-	// from year 0001.
-	days := 0
-	if !objRetention.RetainUntilDate.IsZero() && objRetention.RetainUntilDate.After(t) {
-		// Time.Sub saturates after about 292 years. Count seconds instead so
-		// maximum-retention policies also apply to distant RFC3339 dates.
-		seconds := objRetention.RetainUntilDate.Unix() - t.Unix()
-		days = int(seconds / 86400)
-		if seconds%86400 != 0 || objRetention.RetainUntilDate.Nanosecond() > t.Nanosecond() {
-			days++
-		}
+	if err := setRemainingRetentionDays(conditions, objRetention.RetainUntilDate.Time); err != nil {
+		return false
 	}
-	conditions["object-lock-remaining-retention-days"] = []string{strconv.Itoa(days)}
 	return globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
@@ -249,46 +277,101 @@ func enforceRetentionBypassForPut(ctx context.Context, r *http.Request, oi Objec
 	}
 }
 
+// refuseLockedObjectInfo returns ObjectLocked when an existing stored version
+// (as read by goi/gerr) is protected by Object Lock, ignoring missing versions
+// and delete markers (MethodNotAllowed) while propagating storage errors.
+func refuseLockedObjectInfo(ctx context.Context, bucket, object, versionID string, goi ObjectInfo, gerr error) error {
+	if gerr != nil {
+		if isErrObjectNotFound(gerr) || isErrVersionNotFound(gerr) || errors.As(gerr, &MethodNotAllowed{}) {
+			return nil
+		}
+		return gerr
+	}
+	if isObjectInfoLocked(ctx, goi) {
+		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: versionID}
+	}
+	return nil
+}
+
 // checkObjectLockedForOverwrite re-checks under the object write lock whether an
-// in-place write to the null version (such as a directory object) would
-// overwrite a locked version in an Object Lock bucket.
+// in-place write to the null version would overwrite a locked version in an
+// Object Lock bucket.
 func checkObjectLockedForOverwrite(ctx context.Context, bucket, object string, getObjectInfoFn GetObjectInfoFn) error {
 	if isMinioMetaBucketName(bucket) {
 		return nil
 	}
 	retentionCfg, err := globalBucketObjectLockSys.Get(bucket)
-	if err != nil {
+	if err != nil || !retentionCfg.LockEnabled {
 		return err
 	}
-	if !retentionCfg.LockEnabled {
+	return checkVersionLockedForOverwrite(ctx, bucket, object, nullVersionID, getObjectInfoFn, TransitionOptions{})
+}
+
+// checkVersionLockedForOverwrite re-checks under the object write lock
+// whether a write would replace the stored version versionID (the null
+// version if empty) while Object Lock protects it.
+func checkVersionLockedForOverwrite(ctx context.Context, bucket, object, versionID string, getObjectInfoFn GetObjectInfoFn, transition TransitionOptions) error {
+	if isMinioMetaBucketName(bucket) {
 		return nil
 	}
+	versionID = normalizeVersionID(versionID)
 	objInfo, err := getObjectInfoFn(ctx, bucket, object, ObjectOptions{
-		VersionID:  nullVersionID,
+		VersionID:  versionID,
+		Transition: transition,
 		NoLock:     true,
 		NoAuditLog: true,
 	})
-	if err != nil {
-		if isErrObjectNotFound(err) || isErrVersionNotFound(err) || errors.As(err, &MethodNotAllowed{}) {
-			return nil
-		}
-		return err
+	return refuseLockedObjectInfo(ctx, bucket, object, versionID, objInfo, err)
+}
+
+// refuseLockedMarkerOverwrite refuses a delete marker write that would replace
+// the stored version it names while Object Lock protects it.
+func refuseLockedMarkerOverwrite(ctx context.Context, bucket, object, versionID string, goi ObjectInfo, gerr error) error {
+	return refuseLockedObjectInfo(ctx, bucket, object, versionID, goi, gerr)
+}
+
+// checkWriteOverwriteUnderLock runs the under-lock overwrite guards for
+// PutObject, CopyObject, and CompleteMultipartUpload without reading the null
+// version twice when RefuseLockedOverwrite already checked it. When
+// rejectExistingVersion is true (non-replicated multipart completion of a
+// specific non-null versionID), an already-existing version is rejected with
+// errAuthentication.
+func checkWriteOverwriteUnderLock(ctx context.Context, bucket, object, versionID string, getObjectInfo GetObjectInfoFn, opts ObjectOptions, rejectExistingVersion bool) error {
+	if opts.replicaObjectInfo != nil {
+		getObjectInfo = opts.replicaObjectInfo
 	}
-	if objectlock.GetObjectLegalHoldMeta(objInfo.UserDefined).Status == objectlock.LegalHoldOn {
-		return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: nullVersionID}
-	}
-	r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
-	if r.Mode == objectlock.RetCompliance || r.Mode == objectlock.RetGovernance {
-		t, err := objectlock.UTCNowNTP()
-		if err != nil {
-			internalLogIf(ctx, err, logger.WarningKind)
-			return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: nullVersionID}
-		}
-		if r.RetainUntilDate.After(t) {
-			return ObjectLocked{Bucket: bucket, Object: decodeDirObject(object), VersionID: nullVersionID}
+	isNull := versionID == "" || versionID == nullVersionID
+	if opts.RefuseLockedOverwrite {
+		if err := checkVersionLockedForOverwrite(ctx, bucket, object, versionID, getObjectInfo, opts.Transition); err != nil {
+			return err
 		}
 	}
-	return nil
+	if opts.ReplicationRequest || opts.ReplicaLockReconcile || opts.DataMovement {
+		return nil
+	}
+	if isNull {
+		if opts.RefuseLockedOverwrite {
+			return nil // already checked nullVersionID unconditionally above
+		}
+		return checkObjectLockedForOverwrite(ctx, bucket, object, getObjectInfo)
+	}
+	if !rejectExistingVersion {
+		return nil
+	}
+	_, gerr := getObjectInfo(ctx, bucket, object, ObjectOptions{
+		VersionID:        versionID,
+		Versioned:        opts.Versioned,
+		VersionSuspended: opts.VersionSuspended,
+		NoLock:           true,
+	})
+	switch {
+	case gerr == nil, errors.As(gerr, &MethodNotAllowed{}):
+		return errAuthentication
+	case isErrVersionNotFound(gerr) || isErrObjectNotFound(gerr):
+		return nil
+	default:
+		return gerr
+	}
 }
 
 // checkPutObjectLockAllowed enforces object retention policy and legal hold policy
@@ -307,6 +390,8 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	var legalHold objectlock.ObjectLegalHold
 
 	retentionRequested := objectlock.IsObjectLockRetentionRequested(rq.Header)
+	// A timestamp without a value is a replicated retention removal.
+	retentionRequested = retentionRequested || replicaTrusted && rq.Header.Get(xhttp.MinIOSourceObjectRetentionTimestamp) != ""
 	legalHoldRequested := objectlock.IsObjectLockLegalHoldRequested(rq.Header)
 
 	retentionCfg, err := globalBucketObjectLockSys.Get(bucket)
@@ -327,33 +412,25 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	if err != nil {
 		return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
 	}
+	// Match putOpts before checking the destination. Only trusted replication
+	// may select a version. Directory writes select the null version below.
+	if opts.VersionID != "" && !opts.ReplicationRequest {
+		return mode, retainDate, legalHold, ErrAccessDenied
+	}
 	if isDirObject(object) && opts.VersionID == "" {
 		opts.VersionID = nullVersionID
 	}
 
 	if opts.VersionID != "" && !replicaTrusted {
 		objInfo, err := getObjectInfoFn(ctx, bucket, object, opts)
-		if err != nil {
-			if !isErrObjectNotFound(err) && !isErrVersionNotFound(err) && !errors.As(err, &MethodNotAllowed{}) {
-				return mode, retainDate, legalHold, toAPIErrorCode(ctx, err)
-			}
-		} else {
+		if lockErr := refuseLockedObjectInfo(ctx, bucket, object, opts.VersionID, objInfo, err); lockErr != nil {
+			return mode, retainDate, legalHold, toAPIErrorCode(ctx, lockErr)
+		}
+		if err == nil {
 			r := objectlock.GetObjectRetentionMeta(objInfo.UserDefined)
-			t, err := objectlock.UTCNowNTP()
-			if err != nil {
-				internalLogIf(ctx, err, logger.WarningKind)
-				return mode, retainDate, legalHold, ErrObjectLocked
-			}
-			if (r.Mode == objectlock.RetCompliance || r.Mode == objectlock.RetGovernance) && r.RetainUntilDate.After(t) {
-				return mode, retainDate, legalHold, ErrObjectLocked
-			}
 			mode = r.Mode
 			retainDate = r.RetainUntilDate
 			legalHold = objectlock.GetObjectLegalHoldMeta(objInfo.UserDefined)
-			// Disallow overwriting an object on legal hold
-			if legalHold.Status == objectlock.LegalHoldOn {
-				return mode, retainDate, legalHold, ErrObjectLocked
-			}
 		}
 	}
 
@@ -403,6 +480,17 @@ func checkPutObjectLockAllowed(ctx context.Context, rq *http.Request, bucket, ob
 	return mode, retainDate, legalHold, ErrNone
 }
 
+// applyPostObjectLock applies the ordinary PUT rules to an authorized form
+// upload. The handler checks the signer's permissions for every key first.
+func applyPostObjectLock(r *http.Request, bucket, object string, getObjectInfo GetObjectInfoFn, metadata map[string]string) APIErrorCode {
+	mode, until, hold, code := checkPutObjectLockAllowed(r.Context(), r, bucket, object, getObjectInfo, ErrNone, ErrNone, false)
+	if code != ErrNone {
+		return code
+	}
+	applyReplicatedObjectLock(metadata, objectLockState{}, false, mode, until, hold, time.Time{}, time.Time{})
+	return ErrNone
+}
+
 // NewBucketObjectLockSys returns initialized BucketObjectLockSys
 func NewBucketObjectLockSys() *BucketObjectLockSys {
 	return &BucketObjectLockSys{}
@@ -415,14 +503,126 @@ type objectLockState struct {
 	legalHold, legalHoldTimestamp         string
 }
 
+// Quorum reads look up these stored keys once per drive.
+var (
+	objectLockModeKey        = strings.ToLower(xhttp.AmzObjectLockMode)
+	objectLockRetainUntilKey = strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)
+	objectLockLegalHoldKey   = strings.ToLower(xhttp.AmzObjectLockLegalHold)
+)
+
 func storedObjectLockState(metadata map[string]string) objectLockState {
 	return objectLockState{
-		mode:               metadata[strings.ToLower(xhttp.AmzObjectLockMode)],
-		retainUntil:        metadata[strings.ToLower(xhttp.AmzObjectLockRetainUntilDate)],
+		mode:               metadata[objectLockModeKey],
+		retainUntil:        metadata[objectLockRetainUntilKey],
 		retentionTimestamp: metadata[ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp],
-		legalHold:          metadata[strings.ToLower(xhttp.AmzObjectLockLegalHold)],
+		legalHold:          metadata[objectLockLegalHoldKey],
 		legalHoldTimestamp: metadata[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp],
 	}
+}
+
+func reducePoolLockState(copies []PoolObjInfo, readState func(map[string]string) objectLockState) objectLockState {
+	locks := objectLockReducer{state: readState(copies[0].ObjInfo.UserDefined)}
+	for _, copy := range copies[1:] {
+		locks.merge(readState(copy.ObjInfo.UserDefined))
+	}
+	return locks.state
+}
+
+// objectLockReducer orders retention and legal hold independently across
+// copies of one version, using a single clock reading for active COMPLIANCE.
+type objectLockReducer struct {
+	state     objectLockState
+	now       time.Time
+	clockRead bool
+	mixed     bool
+}
+
+func (r *objectLockReducer) merge(next objectLockState) {
+	state := &r.state
+	if next == *state {
+		return
+	}
+	r.mixed = true
+	if !r.clockRead && (state.mode == string(objectlock.RetCompliance) || next.mode == string(objectlock.RetCompliance)) {
+		var err error
+		r.now, err = objectlock.UTCNowNTP()
+		if err != nil {
+			r.now = time.Time{} // An unavailable clock cannot prove retention expired.
+		}
+		r.clockRead = true
+	}
+	// Active COMPLIANCE takes precedence over revisions, longest deadline first.
+	if comparePoolRetention(next, *state, r.now) > 0 {
+		state.mode, state.retainUntil, state.retentionTimestamp = next.mode, next.retainUntil, next.retentionTimestamp
+	}
+	order := compareLockRevision(next.legalHoldTimestamp, state.legalHoldTimestamp)
+	// Equal or unordered conflicting holds resolve to ON, then OFF, then
+	// absence. A strictly newer valid OFF still releases a prior hold.
+	if order == 0 {
+		order = strings.Compare(next.legalHold, state.legalHold)
+	}
+	if order == 0 {
+		order = strings.Compare(next.legalHoldTimestamp, state.legalHoldTimestamp)
+	}
+	if order > 0 {
+		state.legalHold, state.legalHoldTimestamp = next.legalHold, next.legalHoldTimestamp
+	}
+}
+
+func cmpBool(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if a {
+		return 1
+	}
+	return -1
+}
+
+func compareLockRevision(a, b string) int {
+	ta, aok := lockRevisionTime(a)
+	tb, bok := lockRevisionTime(b)
+	if order := cmpBool(aok, bok); order != 0 {
+		return order
+	}
+	if !aok {
+		return 0
+	}
+	return ta.Compare(tb)
+}
+
+func comparePoolRetention(a, b objectLockState, now time.Time) int {
+	au, ae := time.Parse(time.RFC3339Nano, a.retainUntil)
+	bu, be := time.Parse(time.RFC3339Nano, b.retainUntil)
+	ap := a.mode == string(objectlock.RetCompliance) && (ae != nil || now.IsZero() || au.After(now))
+	bp := b.mode == string(objectlock.RetCompliance) && (be != nil || now.IsZero() || bu.After(now))
+	if order := cmpBool(ap, bp); order != 0 {
+		return order
+	}
+	if ap { // An unreadable COMPLIANCE deadline cannot be shortened either.
+		if order := cmpBool(ae != nil, be != nil); order != 0 {
+			return order
+		}
+		if ae == nil && au.Compare(bu) != 0 {
+			return au.Compare(bu)
+		}
+	}
+	if order := compareLockRevision(a.retentionTimestamp, b.retentionTimestamp); order != 0 {
+		return order
+	}
+	if order := strings.Compare(a.mode, b.mode); order != 0 {
+		return order
+	}
+	if order := cmpBool(ae != nil, be != nil); order != 0 {
+		return order
+	}
+	if ae == nil && be == nil && au.Compare(bu) != 0 {
+		return au.Compare(bu)
+	}
+	if order := strings.Compare(a.retainUntil, b.retainUntil); order != 0 {
+		return order
+	}
+	return strings.Compare(a.retentionTimestamp, b.retentionTimestamp)
 }
 
 // olderThan reports whether a stored replication timestamp is missing,
@@ -442,6 +642,29 @@ func (s objectLockState) retentionIsOlderThan(src time.Time) bool {
 
 func (s objectLockState) legalHoldIsOlderThan(src time.Time) bool {
 	return olderThan(s.legalHoldTimestamp, src)
+}
+
+// A peer's ordering timestamp cannot override an unexpired COMPLIANCE lock.
+func (s objectLockState) complianceWouldWeaken(incoming objectLockState) bool {
+	return s.mode == string(objectlock.RetCompliance) && s.retentionWouldWeaken(incoming)
+}
+
+// retentionWouldWeaken reports a removal, mode change or shorter deadline
+// while the destination retention is still active.
+func (s objectLockState) retentionWouldWeaken(incoming objectLockState) bool {
+	if !objectlock.RetMode(s.mode).Valid() {
+		return false
+	}
+	until, err := time.Parse(time.RFC3339Nano, s.retainUntil)
+	if err != nil {
+		return true
+	}
+	nextUntil, nextErr := time.Parse(time.RFC3339Nano, incoming.retainUntil)
+	if incoming.mode == s.mode && nextErr == nil && !nextUntil.Before(until) {
+		return false
+	}
+	now, err := objectlock.UTCNowNTP()
+	return err != nil || until.After(now)
 }
 
 // restoreRetention and restoreLegalHold put the stored state back into
@@ -477,14 +700,20 @@ func (s objectLockState) restoreLegalHold(metadata map[string]string) {
 // (an older incoming value must not win over a newer stored one just because the
 // read timed out).
 func replicaStoredLock(ctx context.Context, getObjectInfo GetObjectInfoFn, bucket, object, versionID string) (objectLockState, error) {
-	oi, err := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID})
+	oi, err := replicaStoredObjectInfo(ctx, getObjectInfo, bucket, object, versionID)
+	return storedObjectLockState(oi.UserDefined), err
+}
+
+// The same destination lookup supplies both Object Lock and tag revisions.
+func replicaStoredObjectInfo(ctx context.Context, getObjectInfo GetObjectInfoFn, bucket, object, versionID string) (ObjectInfo, error) {
+	oi, err := getObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: versionID, ReplicationRequest: true})
 	switch {
 	case err == nil:
-		return storedObjectLockState(oi.UserDefined), nil
+		return oi, nil
 	case isErrObjectNotFound(err) || isErrVersionNotFound(err):
-		return objectLockState{}, nil
+		return ObjectInfo{}, nil
 	default:
-		return objectLockState{}, err
+		return ObjectInfo{}, err
 	}
 }
 
@@ -559,15 +788,20 @@ func applyReplicatedObjectLock(metadata map[string]string, stored objectLockStat
 // which for a stored removal means clearing the incoming value and keeping only
 // the removal's timestamp. Only the two lock keys and their reserved timestamps
 // move; a non-replica write never sets the flag that invokes this.
-func reconcileStoredObjectLock(metadata map[string]string, stored objectLockState) {
+func (opts *ObjectOptions) reconcileStoredObjectLock(metadata map[string]string, dst *ObjectInfo) {
+	stored := storedObjectLockState(dst.UserDefined)
 	incoming := storedObjectLockState(metadata)
 
 	incomingRetentionTS, _ := time.Parse(time.RFC3339Nano, incoming.retentionTimestamp)
-	if !stored.retentionIsOlderThan(incomingRetentionTS) {
-		// The stored retention is at least as new as the incoming one (or the
-		// incoming update is unordered): drop the incoming value and put the stored
-		// state back, which may itself be a removal (value keys absent, timestamp
-		// present).
+	acceptRetention := stored.retentionIsOlderThan(incomingRetentionTS)
+	if acceptRetention && stored.retentionWouldWeaken(incoming) {
+		// Only GOVERNANCE can be bypassed. Internal moves preserve the
+		// server's own ordered revisions without a peer authorization check.
+		acceptRetention = stored.mode == string(objectlock.RetGovernance) &&
+			(opts.DataMovement || opts.replicaGovernanceBypass != nil && opts.replicaGovernanceBypass(dst.VersionID, dst.UserTags))
+	}
+	if !acceptRetention {
+		// Preserve the stored revision together with its value, even for a removal.
 		delete(metadata, strings.ToLower(xhttp.AmzObjectLockMode))
 		delete(metadata, strings.ToLower(xhttp.AmzObjectLockRetainUntilDate))
 		delete(metadata, ReservedMetadataPrefixLower+ObjectLockRetentionTimestamp)

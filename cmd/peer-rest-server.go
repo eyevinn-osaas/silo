@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/madmin-go/v3/logger/log"
@@ -62,7 +63,7 @@ var (
 	madminOSInfo           = grid.NewJSONPool[madmin.OSInfo]()
 	madminPartitions       = grid.NewJSONPool[madmin.Partitions]()
 	madminProcInfo         = grid.NewJSONPool[madmin.ProcInfo]()
-	madminRealtimeMetrics  = grid.NewJSONPool[madmin.RealtimeMetrics]()
+	madminRealtimeMetrics  = grid.NewJSONPool[realtimeMetrics]()
 	madminServerProperties = grid.NewJSONPool[madmin.ServerProperties]()
 	madminStorageInfo      = grid.NewJSONPool[madmin.StorageInfo]()
 	madminSysConfig        = grid.NewJSONPool[madmin.SysConfig]()
@@ -84,7 +85,7 @@ var (
 	getLocksRPC                    = grid.NewSingleHandler[*grid.MSS, *localLockMap](grid.HandlerGetLocks, grid.NewMSS, func() *localLockMap { return &localLockMap{} })
 	getMemInfoRPC                  = grid.NewSingleHandler[*grid.MSS, *grid.JSON[madmin.MemInfo]](grid.HandlerGetMemInfo, grid.NewMSS, madminMemInfo.NewJSON)
 	getMetacacheListingRPC         = grid.NewSingleHandler[*listPathOptions, *metacache](grid.HandlerGetMetacacheListing, func() *listPathOptions { return &listPathOptions{} }, func() *metacache { return &metacache{} })
-	getMetricsRPC                  = grid.NewSingleHandler[*grid.URLValues, *grid.JSON[madmin.RealtimeMetrics]](grid.HandlerGetMetrics, grid.NewURLValues, madminRealtimeMetrics.NewJSON)
+	getMetricsRPC                  = grid.NewSingleHandler[*grid.URLValues, *grid.JSON[realtimeMetrics]](grid.HandlerGetMetrics, grid.NewURLValues, madminRealtimeMetrics.NewJSON)
 	getNetInfoRPC                  = grid.NewSingleHandler[*grid.MSS, *grid.JSON[madmin.NetInfo]](grid.HandlerGetNetInfo, grid.NewMSS, madminNetInfo.NewJSON)
 	getOSInfoRPC                   = grid.NewSingleHandler[*grid.MSS, *grid.JSON[madmin.OSInfo]](grid.HandlerGetOSInfo, grid.NewMSS, madminOSInfo.NewJSON)
 	getPartitionsRPC               = grid.NewSingleHandler[*grid.MSS, *grid.JSON[madmin.Partitions]](grid.HandlerGetPartitions, grid.NewMSS, madminPartitions.NewJSON)
@@ -116,6 +117,7 @@ var (
 	stopRebalanceRPC               = grid.NewSingleHandler[*grid.MSS, grid.NoPayload](grid.HandlerStopRebalance, grid.NewMSS, grid.NewNoPayload)
 	updateMetacacheListingRPC      = grid.NewSingleHandler[*metacache, *metacache](grid.HandlerUpdateMetacacheListing, func() *metacache { return &metacache{} }, func() *metacache { return &metacache{} })
 	cleanupUploadIDCacheMetaRPC    = grid.NewSingleHandler[*grid.MSS, grid.NoPayload](grid.HandlerClearUploadID, grid.NewMSS, grid.NewNoPayload)
+	restoreCapabilityRPC           = grid.NewSingleHandler[*grid.MSS, *grid.MSS](grid.HandlerRestoreCapability, grid.NewMSS, grid.NewMSS)
 
 	// STREAMS
 	// Set an output capacity of 100 for consoleLog and listenRPC
@@ -422,7 +424,7 @@ func (s *peerRESTServer) GetMemInfoHandler(_ *grid.MSS) (*grid.JSON[madmin.MemIn
 }
 
 // GetMetricsHandler - returns server metrics.
-func (s *peerRESTServer) GetMetricsHandler(v *grid.URLValues) (*grid.JSON[madmin.RealtimeMetrics], *grid.RemoteErr) {
+func (s *peerRESTServer) GetMetricsHandler(v *grid.URLValues) (*grid.JSON[realtimeMetrics], *grid.RemoteErr) {
 	values := v.Values()
 	var types madmin.MetricType
 	if t, _ := strconv.ParseUint(values.Get(peerRESTMetricsTypes), 10, 64); t != 0 {
@@ -784,7 +786,12 @@ func (s *peerRESTServer) SignalServiceHandler(vars *grid.MSS) (np grid.NoPayload
 	return np, nil
 }
 
-// ListenHandler sends http trace messages back to peer rest client
+func newPeerListenFilter(values url.Values, rules event.RulesMap) func(event.Event) bool {
+	// PubSub unsubscribes asynchronously, so the filter can outlive the pooled request values.
+	return newListenFilter(values.Get(peerRESTListenBucket), rules)
+}
+
+// ListenHandler forwards matching events to the listening peer.
 func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, out chan<- *grid.Bytes) *grid.RemoteErr {
 	values := v.Values()
 	defer v.Recycle()
@@ -792,7 +799,6 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 	if len(values[peerRESTListenPrefix]) > 1 {
 		return grid.NewRemoteErrString("invalid request (peerRESTListenPrefix)")
 	}
-	globalAPIConfig.getRequestsPoolCapacity()
 	if len(values[peerRESTListenPrefix]) == 1 {
 		if err := event.ValidateFilterRuleValue(values[peerRESTListenPrefix][0]); err != nil {
 			return grid.NewRemoteErr(err)
@@ -829,24 +835,27 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 
 	rulesMap := event.NewRulesMap(eventNames, pattern, event.TargetID{ID: mustGetUUID()})
 
-	// Listen Publisher uses nonblocking publish and hence does not wait for slow subscribers.
-	// Use buffered channel to take care of burst sends or slow w.Write()
-	ch := make(chan event.Event, globalAPIConfig.getRequestsPoolCapacity())
-	err := globalHTTPListen.Subscribe(mask, ch, ctx.Done(), func(ev event.Event) bool {
-		if ev.S3.Bucket.Name != "" && values.Get(peerRESTListenBucket) != "" {
-			if ev.S3.Bucket.Name != values.Get(peerRESTListenBucket) {
-				return false
-			}
-		}
-		return rulesMap.MatchSimple(ev.EventName, ev.S3.Object.Key)
-	})
+	ch := newListenEventChannel()
+	err := globalHTTPListen.Subscribe(mask, ch, ctx.Done(), newPeerListenFilter(values, rulesMap))
 	if err != nil {
 		return grid.NewRemoteErr(err)
 	}
 
+	send := func(payload []byte) bool {
+		frame := grid.NewBytesWithCopyOf(payload)
+		select {
+		case out <- frame:
+			return true
+		case <-ctx.Done():
+			frame.Recycle()
+			return false
+		}
+	}
+	if values.Get(peerRESTListenReady) == mirrorListenReady && !send([]byte(peerListenHeartbeat)) {
+		return nil
+	}
+
 	// Process until remote disconnects.
-	// Blocks on upstream (out) congestion.
-	// We have however a dynamic downstream buffer (ch).
 	buf := bytes.NewBuffer(grid.GetByteBuffer())
 	enc := json.NewEncoder(buf)
 	tmpEvt := struct{ Records []event.Event }{[]event.Event{{}}}
@@ -862,7 +871,10 @@ func (s *peerRESTServer) ListenHandler(ctx context.Context, v *grid.URLValues, o
 				peersLogOnceIf(ctx, err, "event: Encode failed")
 				continue
 			}
-			out <- grid.NewBytesWithCopyOf(buf.Bytes())
+			if !send(buf.Bytes()) {
+				grid.PutByteBuffer(buf.Bytes())
+				return nil
+			}
 		}
 	}
 }
@@ -910,6 +922,8 @@ func (s *peerRESTServer) ReloadSiteReplicationConfigHandler(mss *grid.MSS) (np g
 		return np, grid.NewRemoteErr(errServerNotInitialized)
 	}
 
+	// A membership change may also replace the shared signing key.
+	globalSiteReplicatorCred.Set("")
 	peersLogIf(context.Background(), globalSiteReplicationSys.Init(context.Background(), objAPI))
 	return np, nerr
 }
@@ -944,9 +958,10 @@ func (s *peerRESTServer) HandlerClearUploadID(mss *grid.MSS) (np grid.NoPayload,
 	}
 
 	// No need to return errors, this is not a highly strict operation.
-	uploadID := mss.Get(peerRESTUploadID)
-	if uploadID != "" {
+	if uploadID := mss.Get(peerRESTUploadID); uploadID != "" {
 		pools.ClearUploadID(uploadID)
+	} else if bucket := mss.Get(peerRESTBucket); bucket != "" {
+		pools.clearBucketUploadIDs(bucket)
 	}
 
 	return np, nerr
@@ -1122,6 +1137,11 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 	concurrentStr := r.Form.Get(peerRESTConcurrent)
 	storageClass := r.Form.Get(peerRESTStorageClass)
 	bucketName := r.Form.Get(peerRESTBucket)
+	runID := r.Form.Get(peerRESTRunID)
+	if runID != "" && uuid.Validate(runID) != nil {
+		s.writeErrorResponse(w, errInvalidArgument)
+		return
+	}
 	enableSha256 := r.Form.Get(peerRESTEnableSha256) == "true"
 	enableMultipart := r.Form.Get(peerRESTEnableMultipart) == "true"
 
@@ -1146,6 +1166,11 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 		duration = time.Second * 10
 	}
 
+	if err := validateSpeedTestParams(size, concurrent, duration); err != nil {
+		s.writeErrorResponse(w, err)
+		return
+	}
+
 	done := keepHTTPResponseAlive(w)
 
 	result, err := selfSpeedTest(r.Context(), speedTestOpts{
@@ -1154,6 +1179,7 @@ func (s *peerRESTServer) SpeedTestHandler(w http.ResponseWriter, r *http.Request
 		duration:        duration,
 		storageClass:    storageClass,
 		bucketName:      bucketName,
+		runID:           runID,
 		enableSha256:    enableSha256,
 		enableMultipart: enableMultipart,
 		creds:           u.Credentials,
@@ -1206,6 +1232,11 @@ func (s *peerRESTServer) DriveSpeedTestHandler(w http.ResponseWriter, r *http.Re
 		Serial:    serial,
 		BlockSize: blockSize,
 		FileSize:  fileSize,
+	}
+
+	if err := validateDriveSpeedTestOpts(opts); err != nil {
+		s.writeErrorResponse(w, err)
+		return
 	}
 
 	done := keepHTTPResponseAlive(w)
@@ -1291,8 +1322,10 @@ func (s *peerRESTServer) HealBucketHandler(mss *grid.MSS) (np *grid.JSON[madmin.
 	}
 
 	bucketDeleted := mss.Get(peerS3BucketDeleted) == "true"
+	dryRun := mss.Get(peerS3BucketDryRun) == "true"
 	res, err := healBucketLocal(context.Background(), bucket, madmin.HealOpts{
 		Remove: bucketDeleted,
+		DryRun: dryRun,
 	})
 	if err != nil {
 		return np, grid.NewRemoteErr(err)
@@ -1440,6 +1473,7 @@ func registerPeerRESTHandlers(router *mux.Router, gm *grid.Manager) {
 	logger.FatalIf(stopRebalanceRPC.Register(gm, server.StopRebalanceHandler), "unable to register handler")
 	logger.FatalIf(updateMetacacheListingRPC.Register(gm, server.UpdateMetacacheListingHandler), "unable to register handler")
 	logger.FatalIf(cleanupUploadIDCacheMetaRPC.Register(gm, server.HandlerClearUploadID), "unable to register handler")
+	logger.FatalIf(restoreCapabilityRPC.Register(gm, restoreCapabilityHandler), "unable to register handler")
 
 	logger.FatalIf(gm.RegisterStreamingHandler(grid.HandlerTrace, grid.StreamHandler{
 		Handle:      server.TraceHandler,

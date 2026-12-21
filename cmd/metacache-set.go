@@ -39,7 +39,6 @@ import (
 	"github.com/minio/minio/internal/bucket/versioning"
 	"github.com/minio/minio/internal/color"
 	"github.com/minio/minio/internal/hash"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/pgsty/silo-pkg/v3/console"
 )
 
@@ -122,6 +121,10 @@ type listPathOptions struct {
 
 	// pool and set of where the cache is located.
 	pool, set int
+
+	// markerInclusive keeps the marker key in the listing. A versioned listing
+	// that resumes after a version marker needs the remaining versions of it.
+	markerInclusive bool `msg:"-"`
 }
 
 func init() {
@@ -194,10 +197,36 @@ func (o *listPathOptions) shouldSkip(ctx context.Context, entry metaCacheEntry) 
 	if !o.InclDeleted && entry.isObject() && entry.isLatestDeletemarker() && !entry.isObjectDir() {
 		return true
 	}
+	// Free versions are not versions of the object. Without other versions
+	// there is nothing to list, and the entry must not count toward the limit.
+	if o.InclDeleted && entry.isObject() && entry.isAllFreeVersions() {
+		return true
+	}
 	if o.Lifecycle != nil || o.Replication.Config != nil {
 		return triggerExpiryAndRepl(ctx, *o, entry)
 	}
 	return false
+}
+
+// skipCommonPrefix applies the marker and page limit to logical results.
+// Keys sharing a common prefix are contiguous in both the walk and cache.
+func (o *listPathOptions) skipCommonPrefix(entries metaCacheEntries, name string) bool {
+	if o.Separator == slashSeparator {
+		// A directory object and its directory share one page slot.
+		if !o.IncludeDirectories || o.Recursive || name == o.Prefix || !strings.HasSuffix(name, slashSeparator) {
+			return false
+		}
+		return name <= o.Marker || len(entries) > 0 && entries[len(entries)-1].name == name
+	}
+	if o.Separator == "" {
+		return false
+	}
+	i := strings.Index(strings.TrimPrefix(name, o.Prefix), o.Separator)
+	if i < 0 {
+		return false
+	}
+	group := name[:len(o.Prefix)+i+len(o.Separator)]
+	return group <= o.Marker || len(entries) > 0 && strings.HasPrefix(entries[len(entries)-1].name, group)
 }
 
 // gatherResults will collect all results on the input channel and filter results according
@@ -230,6 +259,9 @@ func (o *listPathOptions) gatherResults(ctx context.Context, in <-chan metaCache
 				if o.Limit > 0 && results.len() < o.Limit {
 					results.lastSkippedEntry = entry.name
 				}
+				continue
+			}
+			if o.skipCommonPrefix(results.o, entry.name) {
 				continue
 			}
 			if o.Limit > 0 && results.len() >= o.Limit {
@@ -363,12 +395,11 @@ func (o *listPathOptions) SetFilter() {
 	}
 }
 
-// filter will apply the options and return the number of objects requested by the limit.
-// Will return io.EOF if there are no more entries with the same filter.
-// The last entry can be used as a marker to resume the listing.
-func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSorted, err error) {
+// filter appends matching entries from one cache block. A single lookahead
+// entry distinguishes a full final page from a page with more results.
+func (r *metacacheReader) filter(o listPathOptions, entries metaCacheEntriesSorted) (metaCacheEntriesSorted, error) {
 	// Forward to prefix, if any
-	err = r.forwardTo(o.Prefix)
+	err := r.forwardTo(o.Prefix)
 	if err != nil {
 		return entries, err
 	}
@@ -381,8 +412,7 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 	o.debugln("forwarded to ", o.Prefix, "marker:", o.Marker, "sep:", o.Separator)
 
 	// Filter
-	if !o.Recursive {
-		entries.o = make(metaCacheEntries, 0, o.Limit)
+	if !o.Recursive || o.Separator != slashSeparator && o.Separator != "" {
 		pastPrefix := false
 		err := r.readFn(func(entry metaCacheEntry) bool {
 			if o.Prefix != "" && !strings.HasPrefix(entry.name, o.Prefix) {
@@ -393,7 +423,7 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 			if !o.IncludeDirectories && (entry.isDir() || (!o.Versioned && entry.isObjectDir() && entry.isLatestDeletemarker())) {
 				return true
 			}
-			if !entry.isInDir(o.Prefix, o.Separator) {
+			if !o.Recursive && !entry.isInDir(o.Prefix, o.Separator) {
 				return true
 			}
 			if !o.InclDeleted && entry.isObject() && entry.isLatestDeletemarker() && !entry.isObjectDir() {
@@ -402,17 +432,21 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 			if !o.InclDeleted && entry.isAllFreeVersions() {
 				return true
 			}
+			if o.skipCommonPrefix(entries.o, entry.name) {
+				return true
+			}
 			entries.o = append(entries.o, entry)
-			return entries.len() < o.Limit
+			return entries.len() <= o.Limit
 		})
-		if (err != nil && errors.Is(err, io.EOF)) || pastPrefix || r.nextEOF() {
+		if pastPrefix {
 			return entries, io.EOF
 		}
 		return entries, err
 	}
 
-	// We should not need to filter more.
-	return r.readN(o.Limit, o.InclDeleted, o.IncludeDirectories, o.Versioned, o.Prefix)
+	more, err := r.readN(o.Limit+1-entries.len(), o.InclDeleted, o.IncludeDirectories, o.Versioned, o.Prefix)
+	entries.o = append(entries.o, more.o...)
+	return entries, err
 }
 
 func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOptions) (entries metaCacheEntriesSorted, err error) {
@@ -423,63 +457,89 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 		retryDelay    = 50 * time.Millisecond
 		retryDelay250 = 250 * time.Millisecond
 	)
+	var lastStateCheck time.Time
+	retryWait := func() error {
+		if contextCanceled(ctx) {
+			return ctx.Err()
+		}
+		// A failed producer cannot publish another block. Check on the first
+		// failure, then at most once per retry interval while it is still running.
+		if time.Since(lastStateCheck) >= retryDelay250 {
+			lastStateCheck = time.Now()
+			if err := o.checkMetacacheState(ctx, rpc); err != nil {
+				return fmt.Errorf("remote listing canceled: %w", err)
+			}
+		}
+		retries++
+		delay := retryDelay250
+		if retries == 1 {
+			delay = retryDelay
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	// Probe one online disk per retry, rotating so a missing replica cannot
+	// pin the reader to one disk. A miss only delays the next probe: it never
+	// establishes absence or replaces the quorum read after a probe succeeds.
+	// This bounds missing-block I/O without sleeping once for every disk.
+	nextProbeDisk := 0
+	probePart := func(part int) bool {
+		disks := er.getDisks()
+		for range disks {
+			if contextCanceled(ctx) {
+				return false
+			}
+			i := nextProbeDisk % len(disks)
+			nextProbeDisk = i + 1
+			disk := disks[i]
+			if disk == nil || !disk.IsOnline() {
+				continue
+			}
+			_, err := disk.ReadVersion(ctx, "", minioMetaBucket, o.objectPath(part), "", ReadOptions{})
+			return err == nil
+		}
+		return false
+	}
 
+	retryOtherError := false
 	for {
 		if contextCanceled(ctx) {
 			return entries, ctx.Err()
 		}
 
-		// If many failures, check the cache state.
-		if retries > 10 {
-			err := o.checkMetacacheState(ctx, rpc)
-			if err != nil {
-				return entries, fmt.Errorf("remote listing canceled: %w", err)
-			}
-			retries = 1
-		}
-
 		// All operations are performed without locks, so we must be careful and allow for failures.
-		// Read metadata associated with the object from a disk.
-		if retries > 0 {
-			for _, disk := range er.getDisks() {
-				if disk == nil {
-					continue
-				}
-				if !disk.IsOnline() {
-					continue
-				}
-				_, err := disk.ReadVersion(ctx, "", minioMetaBucket,
-					o.objectPath(0), "", ReadOptions{})
-				if err != nil {
-					time.Sleep(retryDelay250)
-					retries++
-					continue
-				}
-				break
+		if retries > 0 && !retryOtherError && !probePart(0) {
+			if err := retryWait(); err != nil {
+				return entries, err
 			}
-		}
-		retryWait := func() {
-			retries++
-			if retries == 1 {
-				time.Sleep(retryDelay)
-			} else {
-				time.Sleep(retryDelay250)
-			}
+			continue
 		}
 		// Load first part metadata...
 		// Read metadata associated with the object from all disks.
+		retryOtherError = false
 		fi, metaArr, onlineDisks, err := er.getObjectFileInfo(ctx, minioMetaBucket, o.objectPath(0), ObjectOptions{}, true)
 		if err != nil {
 			switch toObjectErr(err, minioMetaBucket, o.objectPath(0)).(type) {
 			case ObjectNotFound, InsufficientReadQuorum:
-				retryWait()
+				if err := retryWait(); err != nil {
+					return entries, err
+				}
 				continue
 			}
 			// Allow one fast retry for other errors.
 			if retries > 0 {
 				return entries, fmt.Errorf("reading first part metadata: %v", err)
 			}
-			retryWait()
+			retryOtherError = true
+			if err := retryWait(); err != nil {
+				return entries, err
+			}
 			continue
 		}
 
@@ -487,14 +547,9 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 		switch {
 		case err == nil:
 		case errors.Is(err, io.ErrUnexpectedEOF):
-			if retries == 10 {
-				err := o.checkMetacacheState(ctx, rpc)
-				if err != nil {
-					return entries, fmt.Errorf("remote listing canceled: %w", err)
-				}
-				retries = -1
+			if err := retryWait(); err != nil {
+				return entries, err
 			}
-			retryWait()
 			continue
 		case errors.Is(err, io.EOF):
 			return entries, io.EOF
@@ -508,39 +563,19 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 			}
 
 			if partN != loadedPart {
-				if retries > 10 {
-					err := o.checkMetacacheState(ctx, rpc)
-					if err != nil {
-						return entries, fmt.Errorf("waiting for next part %d: %w", partN, err)
+				if retries > 0 && !probePart(partN) {
+					if err := retryWait(); err != nil {
+						return entries, err
 					}
-					retries = 1
-				}
-
-				if retries > 0 {
-					// Load from one disk only
-					for _, disk := range er.getDisks() {
-						if disk == nil {
-							continue
-						}
-						if !disk.IsOnline() {
-							continue
-						}
-						_, err := disk.ReadVersion(ctx, "", minioMetaBucket,
-							o.objectPath(partN), "", ReadOptions{})
-						if err != nil {
-							time.Sleep(retryDelay250)
-							retries++
-							continue
-						}
-						break
-					}
+					continue
 				}
 
 				// Load partN metadata...
 				fi, metaArr, onlineDisks, err = er.getObjectFileInfo(ctx, minioMetaBucket, o.objectPath(partN), ObjectOptions{}, true)
 				if err != nil {
-					time.Sleep(retryDelay250)
-					retries++
+					if err := retryWait(); err != nil {
+						return entries, err
+					}
 					continue
 				}
 				loadedPart = partN
@@ -561,33 +596,32 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 			}()
 
 			tmp := newMetacacheReader(pr)
-			e, err := tmp.filter(o)
+			page, err := tmp.filter(o, entries)
 			pr.CloseWithError(err)
 			tmp.Close()
-			entries.o = append(entries.o, e.o...)
-			if o.Limit > 0 && entries.len() > o.Limit {
-				entries.truncate(o.Limit)
-				return entries, nil
-			}
-			if err == nil {
-				// We stopped within the listing, we are done for now...
-				return entries, nil
-			}
 			if err != nil && !errors.Is(err, io.EOF) {
 				switch toObjectErr(err, minioMetaBucket, o.objectPath(partN)).(type) {
 				case ObjectNotFound:
-					retries++
-					time.Sleep(retryDelay250)
+					if err := retryWait(); err != nil {
+						return entries, err
+					}
 					continue
 				case InsufficientReadQuorum:
-					retries++
 					loadedPart = -1
-					time.Sleep(retryDelay250)
+					if err := retryWait(); err != nil {
+						return entries, err
+					}
 					continue
 				default:
 					internalLogIf(ctx, err)
 					return entries, err
 				}
+			}
+
+			entries = page
+			if entries.len() > o.Limit {
+				entries.truncate(o.Limit)
+				return entries, nil
 			}
 
 			// We finished at the end of the block.
@@ -700,9 +734,46 @@ func getQuorumDisks(disks []StorageAPI, infos []DiskInfo, readQuorum int) (newDi
 	return newDisks
 }
 
+// resolveListEntry keeps the existing walk resolution and fallback eligibility.
+// Eligible latest-only disagreements are resolved at the pool merger, where a
+// current absence can replace the entire same-name group, including stale walks.
+func (er *erasureObjects) resolveListEntry(entries metaCacheEntries, errs []error, resolver *metadataResolutionParams) *metaCacheEntry {
+	entry, ok := entries.resolve(resolver)
+	if ok {
+		return entry
+	}
+	if resolver.requestedVersions != 1 {
+		return nil
+	}
+	valid := 0
+	for i := range entries {
+		if !entries[i].isObject() {
+			continue
+		}
+		if _, err := entries[i].xlmeta(); err != nil {
+			continue
+		}
+		valid++
+		if entry == nil {
+			entry = &entries[i]
+		}
+	}
+	for _, err := range errs {
+		if err != nil {
+			valid++
+		}
+	}
+	if entry == nil || valid < resolver.objQuorum {
+		return nil
+	}
+	// This entry exists only in the internal set-to-pool stream. Do not retain
+	// an arbitrary walk snapshot or encode the pending state as metadata.
+	return &metaCacheEntry{name: entry.name, listingSet: er}
+}
+
 // Will return io.EOF if continuing would not yield more results.
 func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, results chan<- metaCacheEntry) (err error) {
-	defer xioutil.SafeClose(results)
+	// The caller records the terminal error before closing results.
 	o.debugf(color.Green("listPath:")+" with options: %#v", o)
 
 	// get prioritized non-healing disks for listing
@@ -761,15 +832,16 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, resul
 	}
 	ctxDone := ctx.Done()
 	return listPathRaw(ctx, listPathRawOptions{
-		disks:         disks,
-		fallbackDisks: fallbackDisks,
-		bucket:        o.Bucket,
-		path:          o.BaseDir,
-		recursive:     o.Recursive,
-		filterPrefix:  o.FilterPrefix,
-		minDisks:      listingQuorum,
-		forwardTo:     o.Marker,
-		perDiskLimit:  limit,
+		disks:          disks,
+		fallbackDisks:  fallbackDisks,
+		bucket:         o.Bucket,
+		path:           o.BaseDir,
+		recursive:      o.Recursive,
+		filterPrefix:   o.FilterPrefix,
+		minDisks:       listingQuorum,
+		forwardTo:      o.Marker,
+		includeDeleted: o.InclDeleted,
+		perDiskLimit:   limit,
 		agreed: func(entry metaCacheEntry) {
 			select {
 			case <-ctxDone:
@@ -778,8 +850,8 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions, resul
 		},
 		partial: func(entries metaCacheEntries, errs []error) {
 			// Results Disagree :-(
-			entry, ok := entries.resolve(&resolver)
-			if ok {
+			entry := er.resolveListEntry(entries, errs, &resolver)
+			if entry != nil {
 				select {
 				case <-ctxDone:
 				case results <- *entry:
@@ -809,7 +881,9 @@ func (m *metaCacheRPC) setErr(err string) {
 		// An error is already set.
 		return
 	}
-	meta, _ = m.o.updateMetacacheListing(meta, m.rpc)
+	if updated, err := m.o.updateMetacacheListing(meta, m.rpc); err == nil {
+		meta = updated
+	}
 	*m.meta = meta
 }
 
@@ -951,10 +1025,12 @@ func (er *erasureObjects) saveMetaCacheStream(ctx context.Context, mc *metaCache
 
 //msgp:ignore listPathRawOptions
 type listPathRawOptions struct {
-	disks         []StorageAPI
-	fallbackDisks []StorageAPI
-	bucket, path  string
-	recursive     bool
+	disks          []StorageAPI
+	fallbackDisks  []StorageAPI
+	bucket, path   string
+	recursive      bool
+	includeDeleted bool
+	skipSetCaches  bool
 
 	// Only return results with this prefix.
 	filterPrefix string
@@ -966,6 +1042,7 @@ type listPathRawOptions struct {
 	// An error will be returned if this many disks returned an error.
 	minDisks       int
 	reportNotFound bool
+	verifyWalk     bool // Require a complete stream and its final storage status for metadata inventory.
 
 	// perDiskLimit will limit each disk to return n objects.
 	// If <= 0 all results will be returned until canceled.
@@ -986,6 +1063,20 @@ type listPathRawOptions struct {
 	// more than one disk returned an error.
 	// Will not be called if everything operates as expected.
 	finished func(errs []error)
+}
+
+// A fallback walk starts at the original marker. Appending it to an
+// already started stream could hide a drive error behind the first EOF.
+//
+//msgp:ignore walkDirWriter
+type walkDirWriter struct {
+	io.Writer
+	started bool
+}
+
+func (w *walkDirWriter) Write(p []byte) (int, error) {
+	w.started = w.started || len(p) > 0
+	return w.Writer.Write(p)
 }
 
 // listPathRaw will list a path on the provided drives.
@@ -1028,6 +1119,7 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		return nil
 	}
 	readers := make([]*metacacheReader, len(disks))
+	terminal := make([]*io.PipeReader, len(disks))
 	defer func() {
 		for _, r := range readers {
 			r.Close()
@@ -1039,46 +1131,39 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		defer r.CloseWithError(context.Canceled)
 
 		readers[i] = newMetacacheReader(r)
+		terminal[i] = r
 		d := disks[i]
 
 		// Send request to each disk.
 		go func() {
+			out := walkDirWriter{Writer: w}
 			var werr error
-			if d == nil {
-				werr = errDiskNotFound
-			} else {
-				werr = d.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-			}
-
-			// fallback only when set.
 			for {
-				fd := fallback(werr)
-				if fd == nil {
+				if d == nil {
+					werr = errDiskNotFound
+				} else {
+					werr = d.WalkDir(ctx, WalkDirOptions{
+						Limit:          opts.perDiskLimit,
+						Bucket:         opts.bucket,
+						BaseDir:        opts.path,
+						Recursive:      opts.recursive,
+						IncludeDeleted: opts.includeDeleted,
+						SkipSetCaches:  opts.skipSetCaches,
+						ReportNotFound: opts.reportNotFound,
+						FilterPrefix:   opts.filterPrefix,
+						ForwardTo:      opts.forwardTo,
+					}, &out)
+				}
+				if werr == nil || out.started || ctx.Err() != nil {
 					break
 				}
-				// This fallback is only set when
-				// askDisks is less than total
-				// number of disks per set.
-				werr = fd.WalkDir(ctx, WalkDirOptions{
-					Limit:          opts.perDiskLimit,
-					Bucket:         opts.bucket,
-					BaseDir:        opts.path,
-					Recursive:      opts.recursive,
-					ReportNotFound: opts.reportNotFound,
-					FilterPrefix:   opts.filterPrefix,
-					ForwardTo:      opts.forwardTo,
-				}, w)
-				if werr == nil {
+				d = fallback(werr)
+				if d == nil {
 					break
 				}
+			}
+			if opts.verifyWalk && werr == io.EOF {
+				werr = io.ErrUnexpectedEOF
 			}
 			w.CloseWithError(werr)
 		}()
@@ -1101,23 +1186,40 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 				hasErr++
 				continue
 			}
+			if opts.verifyWalk && r.creator != nil {
+				r.checkInit()
+				if r.err == io.EOF {
+					r.err = io.ErrUnexpectedEOF
+				}
+			}
 			entry, err := r.peek()
+			if err == io.EOF && terminal[i] != nil {
+				// The encoded end marker can precede a local I/O error or
+				// the terminal RPC status. Wait for WalkDir to close the pipe.
+				_, walkErr := io.Copy(io.Discard, terminal[i])
+				terminal[i] = nil
+				if walkErr != nil {
+					err = walkErr
+				}
+			}
 			switch err {
 			case io.EOF:
 				atEOF++
 				continue
 			case nil:
 			default:
-				switch err.Error() {
-				case errFileNotFound.Error():
-					atEOF++
-					fnf++
-					continue
-				case errVolumeNotFound.Error():
-					atEOF++
-					fnf++
-					vnf++
-					continue
+				if !opts.verifyWalk {
+					switch err.Error() {
+					case errFileNotFound.Error():
+						atEOF++
+						fnf++
+						continue
+					case errVolumeNotFound.Error():
+						atEOF++
+						fnf++
+						vnf++
+						continue
+					}
 				}
 				hasErr++
 				errs[i] = fmt.Errorf("drive: %s returned err: %v", disks[i], err)
@@ -1168,6 +1270,9 @@ func listPathRaw(ctx context.Context, opts listPathRawOptions) (err error) {
 		if hasErr > 0 && hasErr+fnf > len(disks)-opts.minDisks {
 			if opts.finished != nil {
 				opts.finished(errs)
+			}
+			if opts.verifyWalk {
+				return errors.Join(metaAbsenceUnproven(opts.bucket, opts.path), errors.Join(errs...))
 			}
 			return errors.Join(errs...)
 		}

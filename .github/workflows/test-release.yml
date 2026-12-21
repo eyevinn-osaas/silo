@@ -25,15 +25,20 @@ on:
       - "buildscripts/minio-upgrade.sh"
       - "buildscripts/sign-release-rpms.sh"
       - "buildscripts/verify-build-provenance.sh"
+      - "buildscripts/check-release-commit.sh"
+      - "buildscripts/check-release-commit_test.sh"
+      - "buildscripts/release-dependency-guard/**"
       - "buildscripts/check-release-state.sh"
       - "buildscripts/check-release-state_test.sh"
       - "buildscripts/verify-rebrand.sh"
       - "buildscripts/verify-helm-migration.sh"
+      - "buildscripts/verify-helm-versions.sh"
       - "buildscripts/helm-migration-guard/**"
       - "helm/silo/**"
       - "buildscripts/rebrand-guard/**"
       - "buildscripts/gen-ldflags.go"
       - ".github/workflows/release.yml"
+      - ".github/workflows/release-helm.yml"
       - ".github/workflows/docker-release.yml"
       - ".github/workflows/finalize-release.yml"
       - ".github/workflows/test-release.yml"
@@ -60,7 +65,7 @@ jobs:
           docker build --build-arg TARGETARCH=${{ matrix.arch }} \
             --target curl-runtime -f Dockerfile.goreleaser -t silo-curl-test .
           docker run --rm silo-curl-test --version | tee curl-version.txt
-          grep -F 'curl 8.22.0 ' curl-version.txt
+          grep -F 'curl 8.24.0 ' curl-version.txt
           grep -F 'HTTP2' curl-version.txt
           docker run --rm silo-curl-test --fail --silent --show-error \
             --connect-timeout 15 --max-time 60 https://curl.se/robots.txt
@@ -97,21 +102,25 @@ jobs:
       - name: GoReleaser config check
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
-          version: v2.18.1
+          version: v2.20.6
           args: check --config .github/goreleaser.yml
 
       - name: Validate Helm chart and legacy upgrade identity
+        env:
+          # Compute test variables sets a synthetic GoReleaser fixture tag;
+          # real tag equality is enforced in release.yml.
+          RELEASE_TAG: ""
         run: buildscripts/verify-helm-migration.sh
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
-          syft-version: v1.50.0
+          syft-version: v1.57.2
 
       - name: Build snapshot artifacts
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
-          version: v2.18.1
+          version: v2.20.6
           # A pull-request snapshot has no trusted release identity. Exercise
           # the SBOM/checksum pipeline here, and reserve keyless signing for
           # the tag-triggered release workflow with GitHub OIDC.
@@ -120,13 +129,34 @@ jobs:
           LDFLAGS: ${{ env.LDFLAGS }}
           PKG_VERSION: ${{ env.PKG_VERSION }}
 
-      - name: Verify archive SBOM and checksum coverage
+      - name: Verify archive formats, documentation, SBOMs, and checksums
         run: |
           set -euo pipefail
-          mapfile -t archives < <(find dist -maxdepth 1 -type f -name 'silo_*.tar.gz' | sort)
-          mapfile -t sboms < <(find dist -maxdepth 1 -type f -name 'silo_*.tar.gz.sbom.json' | sort)
+          mapfile -t archives < <(find dist -maxdepth 1 -type f \( -name 'silo_*.tar.gz' -o -name 'silo_*.zip' \) | sort)
+          mapfile -t sboms < <(find dist -maxdepth 1 -type f \( -name 'silo_*.tar.gz.sbom.json' -o -name 'silo_*.zip.sbom.json' \) | sort)
           test "${#archives[@]}" -eq 6
           test "${#sboms[@]}" -eq 6
+          for os in linux darwin windows; do
+            format=tar.gz
+            binary=silo
+            if [ "${os}" = windows ]; then
+              format=zip
+              binary=silo.exe
+            fi
+            for arch in amd64 arm64; do
+              archive="dist/silo_${PKG_VERSION}_${os}_${arch}.${format}"
+              test -s "${archive}"
+              jq -e '.spdxVersion | startswith("SPDX-")' "${archive}.sbom.json" >/dev/null
+              if [ "${format}" = zip ]; then
+                listing="$(unzip -Z1 "${archive}")"
+              else
+                listing="$(tar -tzf "${archive}")"
+              fi
+              for member in "${binary}" LICENSE NOTICE README.md; do
+                grep -Fx "${member}" <<< "${listing}"
+              done
+            done
+          done
           manifest="dist/silo_${PKG_VERSION}_checksums.txt"
           test -s "${manifest}"
           (
@@ -143,7 +173,7 @@ jobs:
       - name: Install package validation tools
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
           echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
           sudo apt-get update
           sudo apt-get install --yes rpm binutils
@@ -229,15 +259,15 @@ jobs:
             | grep -Fx 'l /usr/share/doc/silo/LICENSE'
           rpm -qp --queryformat '[%{FILEFLAGS:fflags} %{FILENAMES}\n]' "${rpm_file}" \
             | grep -Fx 'l /usr/share/doc/silo/NOTICE'
-          if rpm -qp --conflicts "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --conflicts "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not declare a cross-name conflict with MinIO" >&2
             exit 1
           fi
-          if rpm -qp --obsoletes "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --obsoletes "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not obsolete a MinIO package" >&2
             exit 1
           fi
-          if rpm -qp --provides "${rpm_file}" | grep -qi minio; then
+          if rpm -qp --provides "${rpm_file}" | grep -i minio >/dev/null; then
             echo "RPM must not provide a MinIO package alias" >&2
             exit 1
           fi
@@ -390,7 +420,7 @@ jobs:
               "$@" silo-runtime-test:snapshot silo server /data --address :9000 >/dev/null
             up=""
             for _ in $(seq 1 60); do
-              if docker logs "${name}" 2>&1 | grep -q "API:"; then up=1; break; fi
+              if docker logs "${name}" 2>&1 | grep "API:" >/dev/null; then up=1; break; fi
               if [ "$(docker inspect -f '{{.State.Running}}' "${name}")" != "true" ]; then break; fi
               sleep 1
             done
@@ -400,7 +430,7 @@ jobs:
             code="$(docker inspect -f '{{.State.ExitCode}}' "${name}")"
             elapsed=$((end - start))
             echo "${name}: pid1=${pid1} stop=${elapsed}s exit=${code}"
-            graceful=0; docker logs "${name}" 2>&1 | grep -q "Exiting on signal" && graceful=1
+            graceful=0; docker logs "${name}" 2>&1 | grep "Exiting on signal" >/dev/null && graceful=1
             docker rm -f "${name}" >/dev/null 2>&1 || true
             [ "${graceful}" = "1" ] || { echo "no graceful-shutdown log (${name}) - signal not forwarded"; exit 1; }
             [ "${code}" = "0" ] || { echo "non-zero exit (${name}): ${code}"; exit 1; }
@@ -461,6 +491,17 @@ jobs:
             fi
           done
 
+          # Both variants must trust the same roots: the UBI bundle with the
+          # RHSB-2026-012 blocklist applied, not Debian's bundle.
+          tar -xOf "${ctx}/rootfs.tar" etc/ssl/certs/ca-certificates.crt > "${ctx}/ca.pem"
+          openssl crl2pkcs7 -nocrl -certfile "${ctx}/ca.pem" \
+            | openssl pkcs7 -print_certs -noout > "${ctx}/ca-subjects.txt"
+          test "$(grep -c '^subject=' "${ctx}/ca-subjects.txt")" -gt 100
+          if grep -E '^subject=.*(AAA Certificate Services|emSign ECC Root CA - G3)' "${ctx}/ca-subjects.txt"; then
+            echo "distroless CA bundle still trusts a blocklisted root"
+            exit 1
+          fi
+
           # The baked-in healthcheck must drive Docker's health state on its
           # own, the probe binary must be directly exec-able without any
           # shell, and SIGTERM must still reach PID 1 (the server binary is
@@ -488,7 +529,7 @@ jobs:
             start="$(date +%s)"; docker stop -t 15 "${name}" >/dev/null; end="$(date +%s)"
             code="$(docker inspect -f '{{.State.ExitCode}}' "${name}")"
             elapsed=$((end - start))
-            graceful=0; docker logs "${name}" 2>&1 | grep -q "Exiting on signal" && graceful=1
+            graceful=0; docker logs "${name}" 2>&1 | grep "Exiting on signal" >/dev/null && graceful=1
             echo "${name}: health=${status} stop=${elapsed}s exit=${code}"
             docker rm -f "${name}" >/dev/null 2>&1 || true
             [ "${graceful}" = "1" ] || { echo "no graceful-shutdown log (${name}) - signal not forwarded"; exit 1; }
@@ -505,10 +546,13 @@ jobs:
           bash -n buildscripts/minio-upgrade.sh
           bash -n buildscripts/sign-release-rpms.sh
           bash -n buildscripts/verify-build-provenance.sh
+          bash -n buildscripts/check-release-commit.sh
+          bash -n buildscripts/check-release-commit_test.sh
           bash -n buildscripts/check-release-state.sh
           bash -n buildscripts/check-release-state_test.sh
           bash -n buildscripts/verify-rebrand.sh
           bash -n buildscripts/verify-helm-migration.sh
+          bash -n buildscripts/verify-helm-versions.sh
           sh -n buildscripts/package/postinstall.sh
           sh -n buildscripts/package/preremove.sh
           bash -n buildscripts/package/lifecycle_test.sh
@@ -521,12 +565,17 @@ jobs:
           test -x buildscripts/package-release.sh
           test -x buildscripts/sign-release-rpms.sh
           test -x buildscripts/verify-build-provenance.sh
+          test -x buildscripts/check-release-commit.sh
+          test -x buildscripts/check-release-commit_test.sh
           test -x buildscripts/check-release-state.sh
           test -x buildscripts/check-release-state_test.sh
           test -x buildscripts/verify-rebrand.sh
           test -x buildscripts/verify-helm-migration.sh
+          test -x buildscripts/verify-helm-versions.sh
           test -x buildscripts/package/postinstall.sh
           test -x buildscripts/package/preremove.sh
           test -x buildscripts/package/lifecycle_test.sh
           test -x dockerscripts/docker-entrypoint_test.sh
+          buildscripts/check-release-commit_test.sh
+          GOWORK=off go test ./buildscripts/release-dependency-guard
           buildscripts/check-release-state_test.sh

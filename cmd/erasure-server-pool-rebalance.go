@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"net/http"
@@ -33,10 +32,6 @@ import (
 	"github.com/lithammer/shortuuid/v4"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/lifecycle"
-	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/bucket/versioning"
-	"github.com/minio/minio/internal/hash"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/logger"
 	"github.com/pgsty/silo-pkg/v3/env"
@@ -376,6 +371,9 @@ func (z *erasureServerPools) IsPoolRebalancing(poolIndex int) bool {
 }
 
 func (z *erasureServerPools) rebalanceBuckets(ctx context.Context, poolIdx int) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	doneCh := make(chan error, 1)
 	defer xioutil.SafeClose(doneCh)
 
@@ -450,7 +448,7 @@ func (z *erasureServerPools) rebalanceBuckets(ctx context.Context, poolIdx int) 
 		select {
 		case <-ctx.Done():
 			doneCh <- ctx.Err()
-			return err
+			return ctx.Err()
 		default:
 		}
 
@@ -474,6 +472,10 @@ func (z *erasureServerPools) rebalanceBuckets(ctx context.Context, poolIdx int) 
 		z.bucketRebalanceDone(bucket, poolIdx)
 	}
 
+	if err := ctx.Err(); err != nil {
+		doneCh <- err
+		return err
+	}
 	rebalanceLogEvent(GlobalContext, "Pool %d rebalancing is done", poolIdx+1)
 
 	return err
@@ -538,34 +540,14 @@ func (set *erasureObjects) listObjectsToRebalance(ctx context.Context, bucketNam
 
 // rebalanceBucket rebalances objects under bucket in poolIdx pool
 func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string, poolIdx int) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx = logger.SetReqInfo(ctx, &logger.ReqInfo{})
 
-	var vc *versioning.Versioning
-	var lc *lifecycle.Lifecycle
-	var lr objectlock.Retention
-	var rcfg *replication.Config
-	if bucket != minioMetaBucket {
-		vc, err = globalBucketVersioningSys.Get(bucket)
-		if err != nil {
-			return err
-		}
-
-		// Check if the current bucket has a configured lifecycle policy
-		lc, err = globalLifecycleSys.Get(bucket)
-		if err != nil && !errors.Is(err, BucketLifecycleNotFound{Bucket: bucket}) {
-			return err
-		}
-
-		// Check if bucket is object locked.
-		lr, err = globalBucketObjectLockSys.Get(bucket)
-		if err != nil {
-			return err
-		}
-
-		rcfg, err = getReplicationConfig(ctx, bucket)
-		if err != nil {
-			return err
-		}
+	bpolicy, err := loadMigrationBucketPolicy(ctx, bucket)
+	if err != nil {
+		return err
 	}
 
 	pool := z.serverPools[poolIdx]
@@ -587,21 +569,6 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 	}
 
 	for setIdx, set := range pool.sets {
-		filterLifecycle := func(bucket, object string, fi FileInfo) bool {
-			if lc == nil {
-				return false
-			}
-			versioned := vc != nil && vc.Versioned(object)
-			objInfo := fi.ToObjectInfo(bucket, object, versioned)
-
-			evt := evalActionFromLifecycle(ctx, *lc, lr, rcfg, objInfo)
-			if evt.Action.Delete() {
-				globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_Rebal)
-				return true
-			}
-			return false
-		}
-
 		rebalanceEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
 
@@ -623,7 +590,10 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 			// to create the appropriate stack.
 			versionsSorter(fivs.Versions).reverse()
 
-			var rebalanced, expired int
+			var candidates []FileInfo
+			var expired []migrationExpiredVersion
+			// The key's history in all pools, read once for its versions.
+			var history migrationHistory
 			for _, version := range fivs.Versions {
 				stopFn := globalRebalanceMetrics.log(rebalanceMetricRebalanceObject, poolIdx, bucket, version.Name, version.VersionID)
 
@@ -634,26 +604,22 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 				}
 
 				// Apply lifecycle rules on the objects that are expired.
-				if filterLifecycle(bucket, version.Name, version) {
-					expired++
+				if action := bpolicy.filterLifecycle(ctx, z, bucket, version.Name, version, &history, false); action.Delete() {
+					if ilmDeletesVersionOnly(action) || action.DeleteAll() {
+						candidates = append(candidates, version)
+						expired = append(expired, migrationExpiredVersion{
+							version:            version,
+							event:              lifecycle.Event{Action: action},
+							lifecycleUpdatedAt: bpolicy.lifecycleUpdatedAt,
+							source:             lcEventSrc_Rebal,
+						})
+					}
 					stopFn(version.Size, errors.New("ILM expired object/version will be skipped"))
 					continue
 				}
 
-				// any object with only single DEL marker we don't need
-				// to rebalance, just skip it, this also includes
-				// any other versions that have already expired.
-				remainingVersions := len(fivs.Versions) - expired
-				if version.Deleted && remainingVersions == 1 {
-					rebalanced++
-					stopFn(version.Size, errors.New("DELETE marked object with no other non-current versions will be skipped"))
-					continue
-				}
-
-				versionID := version.VersionID
-				if versionID == "" {
-					versionID = nullVersionID
-				}
+				// Preserve every marker: older versions may live in another pool.
+				versionID := normalizeVersionID(version.VersionID)
 
 				var failure, ignore bool
 				if version.Deleted {
@@ -671,13 +637,15 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 							SkipRebalancing:   true, // make sure we skip the decommissioned pool
 							NoAuditLog:        true,
 						})
+					if isDataMovementSuperseded(err) {
+						err = nil
+					}
 					// This can happen when rebalance stop races with ongoing rebalance workers.
 					// These rebalance failures can be ignored.
 					if err != nil {
 						// This can happen when rebalance stop races with ongoing rebalance workers.
 						// These rebalance failures can be ignored.
 						if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
-							ignore = true
 							stopFn(0, nil)
 							continue
 						}
@@ -687,7 +655,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 					failure = err != nil
 					if !failure {
 						z.updatePoolStats(poolIdx, bucket, version)
-						rebalanced++
+						candidates = append(candidates, version)
 					}
 					auditLogRebalance(ctx, "Rebalance:DeleteMarker", bucket, version.Name, versionID, err)
 					continue
@@ -719,7 +687,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 						continue
 					}
 
-					if err = z.rebalanceObject(ctx, poolIdx, bucket, gr); err != nil {
+					if err = z.rebalanceObject(ctx, poolIdx, bucket, gr); err != nil && !isDataMovementSuperseded(err) {
 						// This can happen when rebalance stop races with ongoing rebalance workers.
 						// These rebalance failures can be ignored.
 						if isErrObjectNotFound(err) || isErrVersionNotFound(err) || isDataMovementOverWriteErr(err) {
@@ -744,21 +712,14 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 					break // break out on first error
 				}
 				z.updatePoolStats(poolIdx, bucket, version)
-				rebalanced++
+				candidates = append(candidates, version)
 			}
 
-			// if all versions were rebalanced, we can delete the object versions.
-			if rebalanced == len(fivs.Versions) {
+			// A skipped or failed sibling does not prevent retiring successful
+			// moves. Cleanup still rechecks each candidate and its destination.
+			if len(candidates) > 0 {
 				stopFn := globalRebalanceMetrics.log(rebalanceMetricRebalanceRemoveObject, poolIdx, bucket, entry.name)
-				_, err := set.DeleteObject(ctx,
-					bucket,
-					encodeDirObject(entry.name),
-					ObjectOptions{
-						DeletePrefix:       true, // use prefix delete to delete all versions at once.
-						DeletePrefixObject: true, // use prefix delete on exact object (this is an optimization to avoid fan-out calls)
-						NoAuditLog:         true,
-					},
-				)
+				_, err := z.removeMovedVersions(ctx, bucket, entry.name, poolIdx, candidates, expired)
 				stopFn(0, err)
 				auditLogRebalance(ctx, "Rebalance:DeleteObject", bucket, entry.name, "", err)
 				if err != nil {
@@ -785,7 +746,7 @@ func (z *erasureServerPools) rebalanceBucket(ctx context.Context, bucket string,
 	}
 
 	wk.Wait()
-	return nil
+	return ctx.Err()
 }
 
 type rebalSaveOpts uint8
@@ -818,6 +779,10 @@ func (z *erasureServerPools) saveRebalanceStats(ctx context.Context, poolIdx int
 	// if not found, we store the memory metadata back
 	// when rebalance status changed, will notify all nodes update status to memory, we can treat the memory metadata is the latest status
 	if errors.Is(err, errConfigNotFound) {
+		if z.rebalMeta == nil {
+			// No rebalance has run, e.g. a rebalance stop without one.
+			return errRebalanceNotStarted
+		}
 		r = z.rebalMeta
 	}
 
@@ -849,92 +814,8 @@ func auditLogRebalance(ctx context.Context, apiName, bucket, object, versionID s
 	})
 }
 
-func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, bucket string, gr *GetObjectReader) (err error) {
-	oi := gr.ObjInfo
-
-	defer func() {
-		gr.Close()
-		auditLogRebalance(ctx, "RebalanceCopyData", oi.Bucket, oi.Name, oi.VersionID, err)
-	}()
-
-	actualSize, err := oi.GetActualSize()
-	if err != nil {
-		return err
-	}
-
-	if oi.isMultipart() {
-		res, err := z.NewMultipartUpload(ctx, bucket, oi.Name, ObjectOptions{
-			VersionID:    oi.VersionID,
-			UserDefined:  migrationObjectMetadata(oi),
-			NoAuditLog:   true,
-			DataMovement: true,
-			SrcPoolIdx:   poolIdx,
-		})
-		if err != nil {
-			return fmt.Errorf("rebalanceObject: NewMultipartUpload() %w", err)
-		}
-		defer z.AbortMultipartUpload(ctx, bucket, oi.Name, res.UploadID, ObjectOptions{NoAuditLog: true})
-
-		parts := make([]CompletePart, len(oi.Parts))
-		for i, part := range oi.Parts {
-			hr, err := hash.NewReader(ctx, io.LimitReader(gr, part.Size), part.Size, "", "", part.ActualSize)
-			if err != nil {
-				return fmt.Errorf("rebalanceObject: hash.NewReader() %w", err)
-			}
-			pi, err := z.PutObjectPart(ctx, bucket, oi.Name, res.UploadID,
-				part.Number,
-				NewPutObjReader(hr),
-				ObjectOptions{
-					PreserveETag: part.ETag, // Preserve original ETag to ensure same metadata.
-					IndexCB: func() []byte {
-						return part.Index // Preserve part Index to ensure decompression works.
-					},
-					NoAuditLog: true,
-				})
-			if err != nil {
-				return fmt.Errorf("rebalanceObject: PutObjectPart() %w", err)
-			}
-			parts[i] = CompletePart{
-				ETag:       pi.ETag,
-				PartNumber: pi.PartNumber,
-			}
-		}
-		_, err = z.CompleteMultipartUpload(ctx, bucket, oi.Name, res.UploadID, parts, ObjectOptions{
-			DataMovement: true,
-			MTime:        oi.ModTime,
-			NoAuditLog:   true,
-		})
-		if err != nil {
-			err = fmt.Errorf("rebalanceObject: CompleteMultipartUpload() %w", err)
-		}
-		return err
-	}
-
-	hr, err := hash.NewReader(ctx, gr, oi.Size, "", "", actualSize)
-	if err != nil {
-		return fmt.Errorf("rebalanceObject: hash.NewReader() %w", err)
-	}
-
-	_, err = z.PutObject(ctx,
-		bucket,
-		oi.Name,
-		NewPutObjReader(hr),
-		ObjectOptions{
-			SrcPoolIdx:   poolIdx,
-			DataMovement: true,
-			VersionID:    oi.VersionID,
-			MTime:        oi.ModTime,
-			UserDefined:  migrationObjectMetadata(oi),
-			PreserveETag: oi.ETag, // Preserve original ETag to ensure same metadata.
-			IndexCB: func() []byte {
-				return oi.Parts[0].Index // Preserve part Index to ensure decompression works.
-			},
-			NoAuditLog: true,
-		})
-	if err != nil {
-		err = fmt.Errorf("rebalanceObject: PutObject() %w", err)
-	}
-	return err
+func (z *erasureServerPools) rebalanceObject(ctx context.Context, poolIdx int, bucket string, gr *GetObjectReader) error {
+	return z.moveObjectData(ctx, poolIdx, bucket, gr, "rebalanceObject", "RebalanceCopyData", auditLogRebalance)
 }
 
 func (z *erasureServerPools) StartRebalance() {
@@ -1010,7 +891,10 @@ const (
 	rebalanceMetricSaveMetadata
 )
 
-var errDataMovementSrcDstPoolSame = errors.New("source and destination pool are the same")
+var (
+	errDataMovementSrcDstPoolSame = errors.New("source and destination pool are the same")
+	errDataMovementSuperseded     = errors.New("another pool holds a newer copy")
+)
 
 func rebalanceTrace(r rebalanceMetric, poolIdx int, startTime time.Time, duration time.Duration, err error, path string, sz int64) madmin.TraceInfo {
 	var errStr string

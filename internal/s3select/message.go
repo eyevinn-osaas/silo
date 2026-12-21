@@ -24,7 +24,6 @@ import (
 	"hash/crc32"
 	"net/http"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	xhttp "github.com/minio/minio/internal/http"
@@ -247,15 +246,16 @@ func NewErrorMessage(errorCode, errorMessage string) []byte {
 type messageWriter struct {
 	writer          http.ResponseWriter
 	getProgressFunc func() (int64, int64)
-	bytesReturned   int64
 
 	payloadBuffer      []byte
 	payloadBufferIndex int
+	bytesReturned      int64 // Record payload bytes flushed by the writer goroutine.
 	payloadCh          chan *bytes.Buffer
 
 	finBytesScanned, finBytesProcessed int64
 
 	errCh  chan []byte
+	stopCh chan struct{}
 	doneCh chan struct{}
 }
 
@@ -278,21 +278,14 @@ func (writer *messageWriter) start() {
 	}
 	recordStagingTicker := time.NewTicker(500 * time.Millisecond)
 
-	// Exit conditions:
-	//
-	// 1. If a writer.write() returns false, select loop below exits and
-	// closes `doneCh` to indicate to caller to also exit.
-	//
-	// 2. If caller (Evaluate()) has an error, it sends an error
-	// message and waits for this go-routine to quit in
-	// FinishWithError()
-	//
-	// 3. If caller is done, it waits for this go-routine to exit
-	// in Finish()
-
+	// Finish and FinishWithError terminate the stream with a final event.
+	// Close and write failures stop the writer without a final event.
 	quitFlag := false
 	for !quitFlag {
 		select {
+		case <-writer.stopCh:
+			quitFlag = true
+
 		case data := <-writer.errCh:
 			quitFlag = true
 			// A record accepted by SendRecord may still be queued when the
@@ -319,8 +312,7 @@ func (writer *messageWriter) start() {
 					break
 				}
 				// Write Stats message, then End message
-				bytesReturned := atomic.LoadInt64(&writer.bytesReturned)
-				if !writer.write(newStatsMessage(writer.finBytesScanned, writer.finBytesProcessed, bytesReturned)) {
+				if !writer.write(newStatsMessage(writer.finBytesScanned, writer.finBytesProcessed, writer.bytesReturned)) {
 					break
 				}
 				writer.write(endMessage)
@@ -340,13 +332,11 @@ func (writer *messageWriter) start() {
 
 		case <-progressTickerC:
 			bytesScanned, bytesProcessed := writer.getProgressFunc()
-			bytesReturned := atomic.LoadInt64(&writer.bytesReturned)
-			if !writer.write(newProgressMessage(bytesScanned, bytesProcessed, bytesReturned)) {
+			if !writer.write(newProgressMessage(bytesScanned, bytesProcessed, writer.bytesReturned)) {
 				quitFlag = true
 			}
 		}
 	}
-	close(writer.doneCh)
 
 	recordStagingTicker.Stop()
 	keepAliveTicker.Stop()
@@ -354,11 +344,12 @@ func (writer *messageWriter) start() {
 		progressTicker.Stop()
 	}
 
-	// Whatever drain the payloadCh to prevent from memory leaking.
+	// Return any queued buffers before signaling completion.
 	for len(writer.payloadCh) > 0 {
 		payload := <-writer.payloadCh
 		bufPool.Put(payload)
 	}
+	close(writer.doneCh)
 }
 
 // stageRecord copies a record into the payload buffer, flushing whenever
@@ -397,7 +388,7 @@ func (writer *messageWriter) flushRecords() bool {
 	}
 	result := writer.write(newRecordsMessage(writer.payloadBuffer[0:writer.payloadBufferIndex]))
 	if result {
-		atomic.AddInt64(&writer.bytesReturned, int64(writer.payloadBufferIndex))
+		writer.bytesReturned += int64(writer.payloadBufferIndex)
 		writer.payloadBufferIndex = 0
 	}
 	return result
@@ -431,6 +422,16 @@ func (writer *messageWriter) FinishWithError(errorCode, errorMessage string) err
 	}
 }
 
+// Close waits for the writer to release the response. If the stream is
+// unfinished, stop it without emitting a terminal event.
+func (writer *messageWriter) Close() {
+	select {
+	case writer.stopCh <- struct{}{}:
+		<-writer.doneCh
+	case <-writer.doneCh:
+	}
+}
+
 // newMessageWriter creates a message writer that writes to the HTTP
 // response writer
 func newMessageWriter(w http.ResponseWriter, getProgressFunc func() (bytesScanned, bytesProcessed int64)) *messageWriter {
@@ -442,6 +443,7 @@ func newMessageWriter(w http.ResponseWriter, getProgressFunc func() (bytesScanne
 		payloadCh:     make(chan *bytes.Buffer, 1),
 
 		errCh:  make(chan []byte),
+		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
 	}
 	go writer.start()

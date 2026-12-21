@@ -26,6 +26,14 @@ import (
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 )
 
+// normalizeVersionID returns versionID, or nullVersionID ("null") when empty.
+func normalizeVersionID(versionID string) string {
+	if versionID == "" {
+		return nullVersionID
+	}
+	return versionID
+}
+
 // counterMap type adds GetValueWithQuorum method to a map[T]int used to count occurrences of values of type T.
 type counterMap[T comparable] map[T]int
 
@@ -69,30 +77,6 @@ func reduceCommonVersions(diskVersions [][]byte, writeQuorum int) (versions []by
 	}
 
 	return []byte{}
-}
-
-// figure out the most commonVersions across disk that satisfies
-// the 'writeQuorum' this function returns '0' if quorum cannot
-// be achieved and disks have too many inconsistent versions.
-func reduceCommonDataDir(dataDirs []string, writeQuorum int) (dataDir string) {
-	dataDirsCount := make(map[string]int)
-	for _, ddir := range dataDirs {
-		dataDirsCount[ddir]++
-	}
-
-	maxCnt := 0
-	for ddir, count := range dataDirsCount {
-		if maxCnt < count {
-			maxCnt = count
-			dataDir = ddir
-		}
-	}
-
-	if maxCnt >= writeQuorum {
-		return dataDir
-	}
-
-	return ""
 }
 
 // Returns number of errors that occurred the most (incl. nil) and the

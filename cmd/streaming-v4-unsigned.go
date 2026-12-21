@@ -24,6 +24,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	xhttp "github.com/minio/minio/internal/http"
 )
 
 // newUnsignedV4ChunkedReader returns a new s3UnsignedChunkedReader that translates
@@ -42,8 +44,10 @@ func newUnsignedV4ChunkedReader(req *http.Request, trailer bool) (io.ReadCloser,
 	if isRequestPresignedSignatureV4(req) {
 		return nil, ErrSignatureVersionNotSupported
 	}
-	if isRequestSignatureV4(req) {
-		if errCode := reqSignatureV4Verify(req, globalSite.Region(), serviceS3); errCode != ErrNone {
+	// Any claimed header credential must pass the complete SigV4 parser. The
+	// streaming auth classification does not require the algorithm prefix.
+	if req.Header.Get(xhttp.Authorization) != "" {
+		if errCode := doesSignatureMatch(unsignedPayloadTrailer, req, globalSite.Region(), serviceS3); errCode != ErrNone {
 			return nil, errCode
 		}
 	}
@@ -83,6 +87,9 @@ func (cr *s3UnsignedChunkedReader) Close() (err error) {
 // Read - implements `io.Reader`, which transparently decodes
 // the incoming AWS Signature V4 streaming signature.
 func (cr *s3UnsignedChunkedReader) Read(buf []byte) (n int, err error) {
+	if cr.err != nil {
+		return 0, cr.err
+	}
 	// First, if there is any unread data, copy it to the client
 	// provided buffer.
 	if cr.offset > 0 {
@@ -213,22 +220,33 @@ func (cr *s3UnsignedChunkedReader) readTrailers() error {
 			if err == io.EOF {
 				return io.ErrUnexpectedEOF
 			}
+			return err
 		}
 		if v != '\r' {
+			if valueBuffer.Len() >= maxTrailerSize {
+				return errMalformedEncoding
+			}
 			valueBuffer.WriteByte(v)
 			continue
 		}
-		// Must end with \r\n\r\n
+		// An empty trailer section has just the terminating CRLF.
+		// Check for missing declared fields below in either case.
+		want := []byte{'\n', '\r', '\n'}
+		if valueBuffer.Len() == 0 {
+			want = want[:1]
+		}
 		var tmp [3]byte
-		_, err = io.ReadFull(cr.reader, tmp[:])
+		got := tmp[:len(want)]
+		_, err = io.ReadFull(cr.reader, got)
 		if err != nil {
 			if err == io.EOF {
 				return io.ErrUnexpectedEOF
 			}
+			return err
 		}
-		if !bytes.Equal(tmp[:], []byte{'\n', '\r', '\n'}) {
+		if !bytes.Equal(got, want) {
 			if cr.debug {
-				fmt.Printf("got %q, want %q\n", string(tmp[:]), "\n\r\n")
+				fmt.Printf("got %q, want %q\n", got, want)
 			}
 			return errMalformedEncoding
 		}

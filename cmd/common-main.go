@@ -56,6 +56,7 @@ import (
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/color"
 	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/config/api"
 	"github.com/minio/minio/internal/handlers"
 	"github.com/minio/minio/internal/kms"
 	"github.com/minio/minio/internal/logger"
@@ -257,6 +258,16 @@ func buildOpenIDConsoleConfig() consoleoauth2.OpenIDPCfg {
 	return m
 }
 
+func embeddedConsoleConfig(endpoint string) consoleapi.MinIOConfig {
+	cfg := consoleapi.MinIOConfig{OpenIDProviders: buildOpenIDConsoleConfig()}
+	// Only the implicit loopback endpoint is local to this process. An
+	// explicit endpoint may route to a different node or through a proxy.
+	if endpoint == "" {
+		cfg.BeginLDAPLogin = beginConsoleLDAPLogin
+	}
+	return cfg
+}
+
 // resetConsoleEnvironment preserves the embedded Console's supported resource
 // settings verbatim. Server derives all other Console settings itself.
 func resetConsoleEnvironment() {
@@ -315,9 +326,7 @@ func initConsoleServer() (*consoleapi.Server, error) {
 
 	// Pass in console application config. This needs to happen before the
 	// ConfigureAPI() call.
-	consoleapi.GlobalMinIOConfig = consoleapi.MinIOConfig{
-		OpenIDProviders: buildOpenIDConsoleConfig(),
-	}
+	consoleapi.GlobalMinIOConfig = embeddedConsoleConfig(globalMinioEndpoint)
 
 	server := consoleapi.NewServer(api)
 	// register all APIs
@@ -881,6 +890,9 @@ func serverHandleEnvVars() {
 		logger.Warning("%s=%s is ignored: Silo in-place updates are permanently disabled", config.EnvUpdate, updateSetting)
 	}
 	globalInplaceUpdateDisabled = true
+	if env.IsSet(api.EnvAPIMultipartListing) {
+		logger.Warning("%s is ignored: multipart listing uses the legacy cache/exact-key behavior; persistent listing is deferred", api.EnvAPIMultipartListing)
+	}
 
 	// Check if the supported credential env vars,
 	// "MINIO_ROOT_USER" and "MINIO_ROOT_PASSWORD" are provided

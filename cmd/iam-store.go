@@ -20,7 +20,6 @@ package cmd
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -138,6 +137,11 @@ func getGroupInfoPath(group string) string {
 	return pathJoin(iamConfigGroupsPrefix, group, iamGroupMembersFile)
 }
 
+// Only the name preserved by storage can become a group cache key.
+func isStoredGroupName(group string) bool {
+	return getGroupInfoPath(group) == iamConfigGroupsPrefix+group+SlashSeparator+iamGroupMembersFile
+}
+
 func getPolicyDocPath(name string) string {
 	return pathJoin(iamConfigPoliciesPrefix, name, iamPolicyFile)
 }
@@ -168,6 +172,25 @@ type UserIdentity struct {
 
 func newUserIdentity(cred auth.Credentials) UserIdentity {
 	return UserIdentity{Version: 1, Credentials: cred, UpdatedAt: UTCNow()}
+}
+
+// isCanonicalIAMAccessKey reports whether pathJoin preserves the supplied
+// key within an identity prefix. Check before any lookup or expiry cleanup.
+func isCanonicalIAMAccessKey(key string) bool {
+	rooted := SlashSeparator + key
+	return key != "" && path.Clean(rooted) == rooted
+}
+
+// bindAccessKey requires an exact match. Legacy records may omit the key,
+// in which case only a canonical name can supply it.
+func (u *UserIdentity) bindAccessKey(key string) bool {
+	if !isCanonicalIAMAccessKey(key) {
+		return false
+	}
+	if u.Credentials.AccessKey == "" {
+		u.Credentials.AccessKey = key
+	}
+	return u.Credentials.AccessKey == key
 }
 
 // GroupInfo contains info about a group
@@ -300,7 +323,7 @@ type iamCache struct {
 	// map of policy names to policy definitions
 	iamPolicyDocsMap map[string]PolicyDoc
 
-	// map of regular username to credentials
+	// map of regular users and service accounts by access key
 	iamUsersMap map[string]UserIdentity
 	// map of regular username to policy names
 	iamUserPolicyMap *xsync.MapOf[string, MappedPolicy]
@@ -330,6 +353,17 @@ func newIamCache() *iamCache {
 		iamUserGroupMemberships: map[string]set.StringSet{},
 		iamGroupPolicyMap:       xsync.NewMapOf[string, MappedPolicy](),
 	}
+}
+
+// cachedRegularUser looks up a user or the local parent of a derived
+// credential. A service account sharing a virtual parent's name has its
+// own status, groups and revocation history.
+func (c *iamCache) cachedRegularUser(name string) (UserIdentity, bool) {
+	u, ok := c.iamUsersMap[name]
+	if ok && u.Credentials.IsServiceAccount() {
+		return UserIdentity{}, false
+	}
+	return u, ok
 }
 
 // buildUserGroupMemberships - builds the memberships map. IMPORTANT:
@@ -372,7 +406,18 @@ func (c *iamCache) removeGroupFromMembershipsMap(group string) {
 	}
 }
 
-func (c *iamCache) policyDBGetGroups(store *IAMStoreSys, userPolicyPresent bool, groups ...string) ([]string, error) {
+// iamMappingLoader is what policyDBGet and policyDBGetGroups need of the
+// store: the identity backend in use and the loads of a mapping or a group
+// the cache does not hold. *IAMStoreSys loads under the lock its caller
+// holds; a caller that must not hold the cache lock across a storage read
+// wraps it (see batchPolicySnapshot).
+type iamMappingLoader interface {
+	getUsersSysType() UsersSysType
+	loadGroup(ctx context.Context, group string, m map[string]GroupInfo) error
+	loadMappedPolicy(ctx context.Context, name string, userType IAMUserType, isGroup bool, m *xsync.MapOf[string, MappedPolicy]) error
+}
+
+func (c *iamCache) policyDBGetGroups(store iamMappingLoader, userPolicyPresent bool, groups ...string) ([]string, error) {
 	var policies []string
 	for _, group := range groups {
 		if store.getUsersSysType() == MinIOUsersSysType {
@@ -433,6 +478,27 @@ func (c *iamCache) policyDBGetGroups(store *IAMStoreSys, userPolicyPresent bool,
 	return policies, err
 }
 
+// readGroupInfo gives the storage loader a private destination. A policy
+// lookup may hold only the read lock on the shared group map.
+func readGroupInfo(ctx context.Context, store iamMappingLoader, name string) (GroupInfo, error) {
+	groups := make(map[string]GroupInfo, 1)
+	if err := store.loadGroup(ctx, name, groups); err != nil {
+		return GroupInfo{}, err
+	}
+	gi, ok := groups[name]
+	if !ok {
+		return GroupInfo{}, errNoSuchGroup
+	}
+	return gi, nil
+}
+
+func (c *iamCache) lookupGroup(store iamMappingLoader, name string) (GroupInfo, error) {
+	if gi, ok := c.iamGroupsMap[name]; ok {
+		return gi, nil
+	}
+	return readGroupInfo(context.Background(), store, name)
+}
+
 // policyDBGet - lower-level helper; does not take locks.
 //
 // If a group is passed, it returns policies associated with the group.
@@ -444,18 +510,12 @@ func (c *iamCache) policyDBGetGroups(store *IAMStoreSys, userPolicyPresent bool,
 // information in IAM (i.e sys.iam*Map) - this info is stored only in the STS
 // generated credentials. Thus we skip looking up group memberships, user map,
 // and group map and check the appropriate policy maps directly.
-func (c *iamCache) policyDBGet(store *IAMStoreSys, name string, isGroup bool, policyPresent bool) ([]string, time.Time, error) {
+func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool, policyPresent bool) ([]string, time.Time, error) {
 	if isGroup {
 		if store.getUsersSysType() == MinIOUsersSysType {
-			g, ok := c.iamGroupsMap[name]
-			if !ok {
-				if err := store.loadGroup(context.Background(), name, c.iamGroupsMap); err != nil {
-					return nil, time.Time{}, err
-				}
-				g, ok = c.iamGroupsMap[name]
-				if !ok {
-					return nil, time.Time{}, errNoSuchGroup
-				}
+			g, err := c.lookupGroup(store, name)
+			if err != nil {
+				return nil, time.Time{}, err
 			}
 
 			// Group is disabled, so we return no policy - this
@@ -500,27 +560,20 @@ func (c *iamCache) policyDBGet(store *IAMStoreSys, name string, isGroup bool, po
 		policies = set.CreateStringSet(mp.toSlice()...)
 		updatedAt = mp.UpdatedAt
 	} else {
-		// When looking for a user's policies, we also check if the user
-		// and the groups they are member of are enabled.
-		u, ok := c.iamUsersMap[name]
-		if ok {
-			if !u.Credentials.IsValid() {
-				return nil, time.Time{}, nil
-			}
+		u, regular := c.cachedRegularUser(name)
+		if regular && !u.Credentials.IsValid() {
+			return nil, time.Time{}, nil
 		}
 
-		// For internal IDP regular/service account user accounts, the policy
-		// mapping is iamUserPolicyMap. For STS accounts, the parent user would be
-		// passed here and we lookup the mapping in iamSTSPolicyMap.
 		mp, ok := c.cachedMappedPolicy(name, regUser, false)
 		if !ok {
 			if err := store.loadMappedPolicy(context.TODO(), name, regUser, false, c.iamUserPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
 				return nil, time.Time{}, err
 			}
 			mp, ok = c.cachedMappedPolicy(name, regUser, false)
-			if !ok {
-				// Since user "name" could be a parent user of an STS account, we look up
-				// mappings for those too.
+			// Only virtual parents use STS mappings. A regular user
+			// without a direct mapping can still have group policies.
+			if !ok && !regular {
 				mp, ok = c.cachedMappedPolicy(name, stsUser, false)
 				if !ok {
 					// Attempt to load parent user mapping for STS accounts
@@ -647,6 +700,20 @@ func setDefaultCannedPolicies(policies map[string]PolicyDoc) {
 	}
 }
 
+// Remove a stored policy from cache. A built-in policy's deletion removes its
+// override, so its native definition remains available with native metadata.
+// The durable tombstone is retained separately to reject stale overrides.
+func removePolicyFromCache(name string, policies map[string]PolicyDoc) (restoredDefault bool) {
+	delete(policies, name)
+	for _, p := range policy.DefaultPolicies {
+		if p.Name == name {
+			policies[name] = defaultPolicyDoc(p.Definition)
+			return true
+		}
+	}
+	return false
+}
+
 // LoadIAMCache reads all IAM items and populates a new iamCache object and
 // replaces the in-memory cache object.
 func (store *IAMStoreSys) LoadIAMCache(ctx context.Context, firstTime bool) error {
@@ -711,13 +778,18 @@ func (store *IAMStoreSys) LoadIAMCache(ctx context.Context, firstTime bool) erro
 		if err := store.loadUsers(ctx, svcUser, newCache.iamUsersMap); err != nil {
 			return err
 		}
+		// Rebuild STS revisions as well: a missed etcd watch event must not
+		// leave a cached token valid or hide its tombstone after a restart.
+		if err := store.loadUsers(ctx, stsUser, newCache.iamSTSAccountsMap); err != nil {
+			return err
+		}
 
 		newCache.buildUserGroupMemberships()
 	}
 
 	for name := range newCache.iamPolicyDocsMap {
 		if store.revisionIndex().get(getPolicyDocPath(name)).Deleted {
-			delete(newCache.iamPolicyDocsMap, name)
+			removePolicyFromCache(name, newCache.iamPolicyDocsMap)
 		}
 	}
 
@@ -754,6 +826,14 @@ func (store *IAMStoreSys) LoadIAMCache(ctx context.Context, firstTime bool) erro
 		cache.updatedAt = time.Now()
 	}
 
+	// Revision loading is independent of cache replacement. Even if ongoing
+	// IAM writes defer the full swap, a missed STS notification must converge.
+	for key := range cache.iamSTSAccountsMap {
+		if store.revisionIndex().get(getUserIdentityPath(key, stsUser)).Deleted {
+			delete(cache.iamSTSAccountsMap, key)
+		}
+	}
+
 	return nil
 }
 
@@ -780,6 +860,14 @@ func (store *IAMStoreSys) unlock() {
 	store.writeMu.Unlock()
 }
 
+// withoutCacheLock temporarily releases the IAM cache lock while keeping
+// writeMu held so concurrent authentication readers proceed during storage I/O.
+func (store *IAMStoreSys) withoutCacheLock(fn func() error) error {
+	store.IAMStorageAPI.unlock()
+	defer store.IAMStorageAPI.lock()
+	return fn()
+}
+
 // HasWatcher - returns if the storage system has a watcher.
 func (store *IAMStoreSys) HasWatcher() bool {
 	_, ok := store.IAMStorageAPI.(iamStorageWatcher)
@@ -795,6 +883,11 @@ func (store *IAMStoreSys) GetUser(user string) (UserIdentity, bool) {
 	if !ok {
 		// Check the sts map
 		u, ok = cache.iamSTSAccountsMap[user]
+	}
+	if ok && u.Credentials.ParentUser == "" {
+		if _, serviceClaim := u.Credentials.Claims[iamPolicyClaimNameSA()]; serviceClaim || u.Credentials.IsTemp() {
+			return UserIdentity{}, false
+		}
 	}
 	if ok && u.Credentials.ParentUser != "" {
 		r := cache.userRevocation(u.Credentials.ParentUser)
@@ -957,14 +1050,17 @@ func removeMembersFromGroup(ctx context.Context, store *IAMStoreSys, cache *iamC
 	}
 	cache.iamGroupsMap[group] = gi
 
-	// update user-group membership map
-	for _, member := range members {
-		gset := cache.iamUserGroupMemberships[member]
-		if gset == nil {
-			continue
+	if _, replicated := iamReplicationTime(ctx); replicated && !updateCacheOnly {
+		// The locked merge can retain newer grants, including ones this
+		// node has not cached yet. Publish the committed memberships.
+		cache.removeGroupFromMembershipsMap(group)
+		cache.updateGroupMembershipsMap(group, &gi)
+	} else {
+		for _, member := range members {
+			if groups := cache.iamUserGroupMemberships[member]; groups != nil {
+				groups.Remove(group)
+			}
 		}
-		gset.Remove(group)
-		cache.iamUserGroupMemberships[member] = gset
 	}
 
 	cache.updatedAt = time.Now()
@@ -981,7 +1077,9 @@ func (store *IAMStoreSys) RemoveUsersFromGroup(ctx context.Context, group string
 	defer store.unlock()
 
 	_, replicated := iamReplicationTime(ctx)
-	if len(members) != 0 {
+	// For peer removals the locked merge checks each grant instead of
+	// comparing the event time with the whole group's revision.
+	if len(members) != 0 && !replicated {
 		if err := store.checkIAMRevision(ctx, getGroupInfoPath(group), false); err != nil {
 			return updatedAt, err
 		}
@@ -1070,9 +1168,49 @@ func (store *IAMStoreSys) SetGroupStatus(ctx context.Context, group string, enab
 	return gi.UpdatedAt, nil
 }
 
+// cacheGroupOnMiss keeps a stored group available for subsequent updates
+// when a notification was missed. A failed read never takes the writer lock.
+func (store *IAMStoreSys) cacheGroupOnMiss(group string, observed time.Time) error {
+	ctx := context.Background()
+	gi, err := readGroupInfo(ctx, store, group)
+	if err != nil {
+		return err
+	}
+
+	cache := store.lock()
+	defer store.unlock()
+	if _, ok := cache.iamGroupsMap[group]; ok {
+		return nil
+	}
+	if !cache.updatedAt.Equal(observed) {
+		// A cache update could have removed the group during the read.
+		// Serialize the retry with writers while allowing cached reads.
+		err = store.withIAMStorage(ctx, func(ctx context.Context) error {
+			gi, err = readGroupInfo(ctx, store, group)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	cache.iamGroupsMap[group] = gi
+	cache.updatedAt = time.Now()
+	return nil
+}
+
 // GetGroupDescription - builds up group description
 func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc, err error) {
 	cache := store.rlock()
+	if store.getUsersSysType() == MinIOUsersSysType {
+		if _, ok := cache.iamGroupsMap[group]; !ok && isStoredGroupName(group) {
+			observed := cache.updatedAt
+			store.runlock()
+			if err := store.cacheGroupOnMiss(group, observed); err != nil {
+				return gd, err
+			}
+			cache = store.rlock()
+		}
+	}
 	defer store.runlock()
 
 	ps, updatedAt, err := cache.policyDBGet(store, group, true, false)
@@ -1090,9 +1228,9 @@ func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc
 		}, nil
 	}
 
-	gi, ok := cache.iamGroupsMap[group]
-	if !ok {
-		return gd, errNoSuchGroup
+	gi, err := cache.lookupGroup(store, group)
+	if err != nil {
+		return gd, err
 	}
 
 	return madmin.GroupDesc{
@@ -1199,7 +1337,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 	cache := store.lock()
 	defer store.unlock()
 
-	// Load existing policy mapping
+	// Only effective mappings can contribute to the updated policy set.
 	var mp MappedPolicy
 	if !isGroup {
 		if userType == stsUser {
@@ -1210,7 +1348,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 
 			mp, _ = stsMap.Load(name)
 		} else {
-			mp, _ = cache.iamUserPolicyMap.Load(name)
+			mp, _ = cache.cachedMappedPolicy(name, userType, false)
 		}
 	} else {
 		if store.getUsersSysType() == MinIOUsersSysType {
@@ -1225,7 +1363,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 				return updatedAt, addedOrRemoved, effectivePolicies, err
 			}
 		}
-		mp, _ = cache.iamGroupPolicyMap.Load(name)
+		mp, _ = cache.cachedMappedPolicy(name, userType, true)
 	}
 
 	// Compute net policy change effect and updated policy mapping
@@ -1363,9 +1501,9 @@ func (store *IAMStoreSys) PolicyDBSet(ctx context.Context, name, policy string, 
 }
 
 // PolicyNotificationHandler - loads given policy from storage. If not present,
-// deletes from cache. This notification only reads from storage, and updates
-// cache. When the notification is for a policy deletion, it updates the
-// user-policy and group-policy maps as well.
+// removes its override from cache. This notification only reads from storage,
+// and updates cache. A deleted built-in override restores its native policy;
+// a deleted custom policy is removed from user-policy and group-policy maps.
 func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy string) error {
 	if policy == "" {
 		return errInvalidArgument
@@ -1376,10 +1514,13 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 
 	err := store.loadPolicyDoc(ctx, policy, cache.iamPolicyDocsMap)
 	if errors.Is(err, errNoSuchPolicy) {
-		// policy was deleted, update cache.
-		delete(cache.iamPolicyDocsMap, policy)
+		if removePolicyFromCache(policy, cache.iamPolicyDocsMap) {
+			cache.updatedAt = time.Now()
+			return nil
+		}
 
-		// update user policy map
+		// Cleanup gives the remaining policies a fresh timestamp. Skip mappings
+		// that are already outside the committed revision boundary.
 		cache.iamUserPolicyMap.Range(func(u string, mp MappedPolicy) bool {
 			pset := mp.policySet()
 			if !pset.Contains(policy) {
@@ -1394,6 +1535,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 					return true
 				}
 			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(u, regUser, false), mp) {
+				return true
+			}
 			pset.Remove(policy)
 			cache.iamUserPolicyMap.Store(u, newMappedPolicy(strings.Join(pset.ToSlice(), ",")))
 			return true
@@ -1405,6 +1549,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 			if !pset.Contains(policy) {
 				return true
 			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(g, regUser, true), mp) {
+				return true
+			}
 			pset.Remove(policy)
 			cache.iamGroupPolicyMap.Store(g, newMappedPolicy(strings.Join(pset.ToSlice(), ",")))
 			return true
@@ -1413,74 +1560,77 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 		cache.updatedAt = time.Now()
 		return nil
 	}
+	if err == nil {
+		cache.updatedAt = time.Now()
+	}
 	return err
 }
 
-// DeletePolicy - deletes policy from storage and cache. When this called in
-// response to a notification (i.e. isFromNotification = true), it skips the
-// validation of policy usage and the attempt to delete in the backend as well
-// (as this is already done by the notifying node).
+// DeletePolicy - deletes a stored policy and restores the native definition
+// when it was a built-in override. Notifications reload committed storage, so
+// a delayed deletion event cannot remove a subsequently recreated policy.
 func (store *IAMStoreSys) DeletePolicy(ctx context.Context, policy string, isFromNotification bool) error {
 	if policy == "" {
 		return errInvalidArgument
+	}
+	if isFromNotification {
+		return store.PolicyNotificationHandler(ctx, policy)
 	}
 
 	cache := store.lock()
 	defer store.unlock()
 
-	if !isFromNotification {
-		if err := store.checkIAMRevision(ctx, getPolicyDocPath(policy), true); err != nil {
-			return err
+	if err := store.checkIAMRevision(ctx, getPolicyDocPath(policy), true); err != nil {
+		return err
+	}
+	if _, replicated := iamReplicationTime(ctx); !replicated {
+		if _, exists := cache.iamPolicyDocsMap[policy]; !exists {
+			// Preserve idempotent local deletion without creating a durable
+			// revocation for a misspelled/nonexistent policy name.
+			return nil
 		}
-		if _, replicated := iamReplicationTime(ctx); !replicated {
-			if _, exists := cache.iamPolicyDocsMap[policy]; !exists {
-				// Preserve idempotent local deletion without creating a durable
-				// revocation for a misspelled/nonexistent policy name.
-				return nil
+		// Check if policy is mapped to any existing user or group. If so, we do not
+		// allow deletion of the policy. If the policy is mapped to an STS account,
+		// we do allow deletion.
+		users := []string{}
+		groups := []string{}
+		cache.iamUserPolicyMap.Range(func(u string, mp MappedPolicy) bool {
+			pset := mp.policySet()
+			if store.getUsersSysType() == MinIOUsersSysType {
+				if _, ok := cache.iamUsersMap[u]; !ok {
+					// This case can happen when a temporary account is
+					// deleted or expired - remove it from userPolicyMap.
+					cache.iamUserPolicyMap.Delete(u)
+					return true
+				}
 			}
-			// Check if policy is mapped to any existing user or group. If so, we do not
-			// allow deletion of the policy. If the policy is mapped to an STS account,
-			// we do allow deletion.
-			users := []string{}
-			groups := []string{}
-			cache.iamUserPolicyMap.Range(func(u string, mp MappedPolicy) bool {
-				pset := mp.policySet()
-				if store.getUsersSysType() == MinIOUsersSysType {
-					if _, ok := cache.iamUsersMap[u]; !ok {
-						// This case can happen when a temporary account is
-						// deleted or expired - remove it from userPolicyMap.
-						cache.iamUserPolicyMap.Delete(u)
-						return true
-					}
-				}
-				if pset.Contains(policy) {
-					users = append(users, u)
-				}
-				return true
-			})
-			cache.iamGroupPolicyMap.Range(func(g string, mp MappedPolicy) bool {
-				pset := mp.policySet()
-				if pset.Contains(policy) {
-					groups = append(groups, g)
-				}
-				return true
-			})
-			if len(users) != 0 || len(groups) != 0 {
-				return errPolicyInUse
+			if pset.Contains(policy) {
+				users = append(users, u)
 			}
-		}
-
-		err := store.deletePolicyDoc(ctx, policy)
-		if errors.Is(err, errNoSuchPolicy) {
-			// Ignore error if policy is already deleted.
-			err = nil
-		}
-		if err != nil {
-			return err
+			return true
+		})
+		cache.iamGroupPolicyMap.Range(func(g string, mp MappedPolicy) bool {
+			pset := mp.policySet()
+			if pset.Contains(policy) {
+				groups = append(groups, g)
+			}
+			return true
+		})
+		if len(users) != 0 || len(groups) != 0 {
+			return errPolicyInUse
 		}
 	}
 
-	delete(cache.iamPolicyDocsMap, policy)
+	err := store.deletePolicyDoc(ctx, policy)
+	if errors.Is(err, errNoSuchPolicy) {
+		// Ignore error if policy is already deleted.
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+
+	removePolicyFromCache(policy, cache.iamPolicyDocsMap)
 	cache.updatedAt = time.Now()
 
 	return nil
@@ -1564,28 +1714,14 @@ func (store *IAMStoreSys) SetPolicy(ctx context.Context, name string, policy pol
 // ListPolicies - fetches all policies from storage and updates cache as well.
 // If bucketName is non-empty, returns policies matching the bucket.
 func (store *IAMStoreSys) ListPolicies(ctx context.Context, bucketName string) (map[string]policy.Policy, error) {
-	cache := store.lock()
-	defer store.unlock()
-
-	m := map[string]PolicyDoc{}
-	err := store.loadPolicyDocs(ctx, m)
+	docs, err := store.ListPolicyDocs(ctx, bucketName)
 	if err != nil {
 		return nil, err
 	}
-
-	// Sets default canned policies
-	setDefaultCannedPolicies(m)
-
-	cache.iamPolicyDocsMap = m
-	cache.updatedAt = time.Now()
-
-	ret := map[string]policy.Policy{}
-	for k, v := range m {
-		if bucketName == "" || v.Policy.MatchResource(bucketName) {
-			ret[k] = v.Policy
-		}
+	ret := make(map[string]policy.Policy, len(docs))
+	for k, v := range docs {
+		ret[k] = v.Policy
 	}
-
 	return ret, nil
 }
 
@@ -1596,18 +1732,25 @@ func (store *IAMStoreSys) ListPolicyDocs(ctx context.Context, bucketName string)
 	defer store.unlock()
 
 	m := map[string]PolicyDoc{}
-	err := store.loadPolicyDocs(ctx, m)
+	err := store.withoutCacheLock(func() error {
+		if err := store.loadPolicyDocs(ctx, m); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	// Sets default canned policies
 	setDefaultCannedPolicies(m)
 
 	cache.iamPolicyDocsMap = m
 	cache.updatedAt = time.Now()
 
-	ret := map[string]PolicyDoc{}
+	ret := make(map[string]PolicyDoc, len(m))
 	for k, v := range m {
 		if bucketName == "" || v.Policy.MatchResource(bucketName) {
 			ret[k] = v
@@ -1652,48 +1795,66 @@ func filterPolicies(cache *iamCache, policyName string, bucketName string) (stri
 	return strings.Join(policies, ","), policy.MergePolicies(toMerge...)
 }
 
-// MergePolicies - accepts a comma separated list of policy names as a string
-// and returns only policies that currently exist in MinIO. It includes hot loading
-// of policies if not in the memory
-func (store *IAMStoreSys) MergePolicies(policyName string) (string, policy.Policy) {
-	var policies []string
-	var missingPolicies []string
-	var toMerge []policy.Policy
-
+// MergePolicies loads and combines the named policies. Only confirmed absent
+// policies may be omitted: a failed read could hide an explicit Deny.
+func (store *IAMStoreSys) MergePolicies(policyName string) (string, policy.Policy, error) {
+	names := newMappedPolicy(policyName).toSlice()
+	allCached := true
 	cache := store.rlock()
-	for _, policy := range newMappedPolicy(policyName).toSlice() {
-		if policy == "" {
+	for _, name := range names {
+		if name == "" {
 			continue
 		}
-		p, found := cache.iamPolicyDocsMap[policy]
-		if !found {
-			missingPolicies = append(missingPolicies, policy)
-			continue
+		if _, found := cache.iamPolicyDocsMap[name]; !found {
+			allCached = false
+			break
 		}
-		policies = append(policies, policy)
-		toMerge = append(toMerge, p.Policy)
+	}
+	if allCached {
+		names, combined := filterPolicies(cache, policyName, "")
+		store.runlock()
+		return names, combined, nil
 	}
 	store.runlock()
 
-	if len(missingPolicies) > 0 {
-		m := make(map[string]PolicyDoc)
-		for _, policy := range missingPolicies {
+	// Re-read every document under the writer lock so a concurrent edit or
+	// deletion cannot be overwritten by a stale lazy load. Publish the loaded
+	// documents only when the whole selection succeeds.
+	cache = store.lock()
+	defer store.unlock()
+	var policies []string
+	var toMerge []policy.Policy
+	loaded := make(map[string]PolicyDoc)
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		p, found := cache.iamPolicyDocsMap[name]
+		if !found {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = store.loadPolicyDoc(ctx, policy, m)
+			err := store.withoutCacheLock(func() error {
+				return store.loadPolicyDoc(ctx, name, loaded)
+			})
 			cancel()
+			if errors.Is(err, errNoSuchPolicy) {
+				continue
+			}
+			if err != nil {
+				return "", policy.Policy{}, fmt.Errorf("load IAM policy %q: %w", name, err)
+			}
+			p, found = loaded[name]
+			if !found {
+				return "", policy.Policy{}, fmt.Errorf("load IAM policy %q returned no document", name)
+			}
 		}
-
-		cache := store.lock()
-		maps.Copy(cache.iamPolicyDocsMap, m)
-		store.unlock()
-
-		for policy, p := range m {
-			policies = append(policies, policy)
-			toMerge = append(toMerge, p.Policy)
-		}
+		policies = append(policies, name)
+		toMerge = append(toMerge, p.Policy)
 	}
-
-	return strings.Join(policies, ","), policy.MergePolicies(toMerge...)
+	if len(loaded) > 0 {
+		maps.Copy(cache.iamPolicyDocsMap, loaded)
+		cache.updatedAt = time.Now()
+	}
+	return strings.Join(policies, ","), policy.MergePolicies(toMerge...), nil
 }
 
 // GetBucketUsers - returns users (not STS or service accounts) that have access
@@ -2003,24 +2164,10 @@ func (store *IAMStoreSys) UserNotificationHandler(ctx context.Context, accessKey
 
 	cred := m[accessKey].Credentials
 	switch userType {
-	case stsUser:
-		// For STS accounts a policy is mapped to the parent user (if a mapping exists).
-		err = store.loadMappedPolicy(ctx, cred.ParentUser, userType, false, cache.iamSTSPolicyMap)
-	case svcUser:
-		// For service accounts, the parent may be a regular (internal) IDP
-		// user or a "virtual" user (parent of an STS account).
-		//
-		// If parent is a regular user => policy mapping is done on that parent itself.
-		//
-		// If parent is "virtual" => policy mapping is done on the virtual
-		// parent and that virtual parent is an stsUser.
-		//
-		// To load the appropriate mapping, we check the parent user type.
-		_, parentIsRegularUser := cache.iamUsersMap[cred.ParentUser]
-		if parentIsRegularUser {
-			err = store.loadMappedPolicy(ctx, cred.ParentUser, regUser, false, cache.iamUserPolicyMap)
-		} else {
-			err = store.loadMappedPolicy(ctx, cred.ParentUser, stsUser, false, cache.iamSTSPolicyMap)
+	case stsUser, svcUser:
+		err = store.ensureDerivedParentLoaded(ctx, cred.ParentUser, cache.iamUsersMap, cache.iamUserPolicyMap, cache.iamSTSPolicyMap, 0)
+		if _, ok := cache.iamUsersMap[cred.ParentUser]; ok {
+			cache.buildUserGroupMemberships()
 		}
 	case regUser:
 		// For regular users, we load the mapped policy.
@@ -2065,13 +2212,12 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	if retained {
 		cache.iamUsersMap[accessKey] = identity
+		cache.updatedAt = time.Now()
+		if store.group != nil {
+			store.group.Forget(accessKey)
+		}
 	} else {
-		delete(cache.iamUsersMap, accessKey)
-		delete(cache.iamSTSAccountsMap, accessKey)
-	}
-	cache.updatedAt = time.Now()
-	if store.group != nil {
-		store.group.Forget(accessKey)
+		store.forgetCachedIdentity(cache, accessKey, userType)
 	}
 	boundary := identity.RevokedBefore
 	if boundary.IsZero() {
@@ -2087,9 +2233,15 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	var cleanupErrors []error
 	if userType == regUser {
+		peer := iamReplicationMetaOf(ctx).peerCredential
 		for _, users := range []map[string]UserIdentity{cache.iamUsersMap, cache.iamSTSAccountsMap} {
 			for key, child := range users {
 				if child.Credentials.ParentUser != accessKey || iamCredentialSurvivesRevocation(child.Credentials, boundary) {
+					continue
+				}
+				// Membership manages the replicator separately. The parent's
+				// revocation still governs whether this credential is usable.
+				if peer && isSiteLocalIAMKey(key) {
 					continue
 				}
 				delete(users, key)
@@ -2098,12 +2250,15 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 				}
 				// The durable parent boundary suffices for STS. Avoid one
 				// permanent tombstone per short-lived random access key.
-				if child.Credentials.IsTemp() {
+				if child.Credentials.IsTemp() && !child.Credentials.IsServiceAccount() {
 					continue
 				}
 				if child.Credentials.IsServiceAccount() {
 					childCtx, _ := iamChildDeletionContext(cleanupCtx, child)
-					if err := store.deleteUserIdentity(childCtx, key, svcUser); err != nil && !errors.Is(err, errIAMStaleUpdate) {
+					// A site-local account found in place of the cached child
+					// is outside this revocation. The parent change still stands.
+					err := store.deleteUserIdentity(childCtx, key, svcUser)
+					if err != nil && !errors.Is(err, errIAMStaleUpdate) && !errors.Is(err, errIAMLocalCredential) {
 						cleanupErrors = append(cleanupErrors, err)
 					}
 				}
@@ -2184,45 +2339,68 @@ func (store *IAMStoreSys) SetTempUser(ctx context.Context, accessKey string, cre
 
 // RevokeTokens - revokes all temporary credentials, or those with matching type,
 // associated with the parent user.
-func (store *IAMStoreSys) RevokeTokens(ctx context.Context, parentUser string, tokenRevokeType string) error {
+func (store *IAMStoreSys) RevokeTokens(ctx context.Context, parentUser string, tokenRevokeType string) ([]string, error) {
 	if parentUser == "" {
-		return errInvalidArgument
+		return nil, errInvalidArgument
 	}
-
+	before := UTCNow()
 	cache := store.lock()
 	defer store.unlock()
-
 	secret, err := getTokenSigningKey()
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	var revoked bool
-	for _, ui := range cache.iamSTSAccountsMap {
-		if ui.Credentials.ParentUser != parentUser {
+	// Another node may have issued a token whose notification was lost.
+	// Enumerate durable identities, retaining cached entries for retrying a
+	// partially propagated revocation. Do not hold up cached authentication.
+	accounts := maps.Clone(cache.iamSTSAccountsMap)
+	if err := store.withIAMStorage(ctx, func(ctx context.Context) error {
+		return store.loadUsers(ctx, stsUser, accounts)
+	}); err != nil {
+		return nil, err
+	}
+	var revoked []string
+	var failures []error
+	for key, ui := range accounts {
+		if ui.Credentials.ParentUser != parentUser || ui.UpdatedAt.After(before) || ui.Credentials.IsExpired() {
 			continue
 		}
 		if tokenRevokeType != "" {
 			claims, err := getClaimsFromTokenWithSecret(ui.Credentials.SessionToken, secret)
 			if err != nil {
-				continue // skip if token is invalid
+				continue
 			}
-			// skip if token type is given and does not match
 			if v, _ := claims.Lookup(tokenRevokeTypeClaim); v != tokenRevokeType {
 				continue
 			}
 		}
-		if err := store.deleteUserIdentity(ctx, ui.Credentials.AccessKey, stsUser); err != nil {
-			return err
+		if err := store.deleteUserIdentity(ctx, key, stsUser); err != nil {
+			failures = append(failures, err)
+			continue
 		}
-		delete(cache.iamSTSAccountsMap, ui.Credentials.AccessKey)
-		revoked = true
+		delete(cache.iamSTSAccountsMap, key)
+		revoked = append(revoked, key)
 	}
-
-	if revoked {
+	if len(revoked) != 0 {
 		cache.updatedAt = time.Now()
 	}
+	return revoked, errors.Join(failures...)
+}
 
+// revokeTempUser applies an immutable token's replicated tombstone without
+// touching the parent, its policies, or other (including newer) tokens.
+func (store *IAMStoreSys) revokeTempUser(ctx context.Context, key string, expiresAt time.Time) error {
+	cache := store.lock()
+	defer store.unlock()
+	u := UserIdentity{Version: 1, Deleted: true, ExpiresAt: expiresAt}
+	if err := store.saveUserIdentity(ctx, key, stsUser, &u); err != nil {
+		return err
+	}
+	delete(cache.iamSTSAccountsMap, key)
+	cache.updatedAt = time.Now()
+	if store.group != nil {
+		store.group.Forget(key)
+	}
 	return nil
 }
 
@@ -2266,59 +2444,70 @@ type ParentUserInfo struct {
 	roleArns      set.StringSet
 }
 
-// GetAllParentUsers - returns all distinct "parent-users" associated with STS
-// or service credentials, mapped to all distinct roleARNs associated with the
-// parent user. The dummy role ARN is associated with parent users from
-// policy-claim based OpenID providers. The root credential as a parent
-// user is not included in the result.
+// GetAllParentUsers returns the non-root parents of service accounts and
+// LDAP or OpenID STS credentials, with all their distinct role ARNs.
+// Claim-based OpenID providers use the dummy role ARN.
 func (store *IAMStoreSys) GetAllParentUsers() map[string]ParentUserInfo {
 	cache := store.rlock()
 	defer store.runlock()
 
-	return store.getParentUsers(cache)
+	return store.getParentUsers(cache, false)
+}
+
+func (store *IAMStoreSys) getOpenIDParentUsers() map[string]ParentUserInfo {
+	cache := store.rlock()
+	defer store.runlock()
+
+	return store.getParentUsers(cache, true)
 }
 
 // assumes store is locked by caller.
-func (store *IAMStoreSys) getParentUsers(cache *iamCache) map[string]ParentUserInfo {
+func (store *IAMStoreSys) getParentUsers(cache *iamCache, openIDOnly bool) map[string]ParentUserInfo {
 	res := map[string]ParentUserInfo{}
-	for _, ui := range cache.iamUsersMap {
-		cred := ui.Credentials
-		// Only consider service account or STS credentials with
-		// non-empty session tokens.
-		if (!cred.IsServiceAccount() && !cred.IsTemp()) ||
-			cred.SessionToken == "" {
+	for _, cred := range store.getSTSAndServiceAccounts(cache) {
+		if cred.SessionToken == "" || cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
 			continue
 		}
 
-		var (
-			err    error
-			claims *jwt.MapClaims
-		)
-
-		if cred.IsServiceAccount() {
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, cred.SecretKey)
-		} else if cred.IsTemp() {
-			var secretKey string
+		serviceAccount := cred.IsServiceAccount()
+		secretKey := cred.SecretKey
+		if !serviceAccount {
+			if !cred.IsTemp() {
+				continue
+			}
+			var err error
 			secretKey, err = getTokenSigningKey()
 			if err != nil {
 				continue
 			}
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		}
-
+		claims, err := getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		if err != nil {
 			continue
 		}
-		if cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
+		// AssumeRole, certificate and custom-token sessions name their own
+		// parent. Service accounts carry this claim even for external users.
+		if parent, ok := claims.Lookup(parentClaim); !serviceAccount && ok && parent == cred.ParentUser {
 			continue
 		}
 
-		subClaimValue := cred.ParentUser
-		if v, ok := claims.Lookup(subClaim); ok {
-			subClaimValue = v
-		}
-		if v, ok := claims.Lookup(ldapActualUser); ok {
-			subClaimValue = v
+		subClaimValue, hasSubject := claims.Lookup(subClaim)
+		if openIDOnly {
+			// Bind each verified subject to its STS parent before combining
+			// roles. Other providers can also issue a subject and issuer.
+			issuer, _ := claims.Lookup(issClaim)
+			if subClaimValue == "" || cred.ParentUser != openIDParentUser(subClaimValue, issuer) {
+				continue
+			}
+			// As in policy resolution, a regular parent takes precedence
+			// over a virtual parent of the same name in older stores.
+			if _, local := cache.cachedRegularUser(cred.ParentUser); local {
+				continue
+			}
+		} else if dn, ok := claims.Lookup(ldapActualUser); ok {
+			subClaimValue = dn
+		} else if !hasSubject {
+			subClaimValue = cred.ParentUser
 		}
 
 		roleArn := openid.DummyRoleARN.String()
@@ -2364,7 +2553,7 @@ func (store *IAMStoreSys) GetAllSTSUserMappings(userPredicate func(string) bool)
 		return true
 	})
 
-	for user := range store.getParentUsers(cache) {
+	for user := range store.getParentUsers(cache, false) {
 		if _, ok := stsMap[user]; !ok {
 			if userPredicate != nil && !userPredicate(user) {
 				continue
@@ -2668,41 +2857,34 @@ func (store *IAMStoreSys) SetUserStatus(ctx context.Context, accessKey string, s
 	cache := store.lock()
 	defer store.unlock()
 
-	ui, ok := cache.iamUsersMap[accessKey]
-	if !ok {
-		return updatedAt, errNoSuchUser
-	}
-	cred := ui.Credentials
-
-	if cred.IsTemp() || cred.IsServiceAccount() {
+	if ui, ok := cache.iamUsersMap[accessKey]; ok && (ui.Credentials.IsTemp() || ui.Credentials.IsServiceAccount()) {
 		return updatedAt, errIAMActionNotAllowed
 	}
-
-	uinfo := newUserIdentity(auth.Credentials{
-		AccessKey: accessKey,
-		SecretKey: cred.SecretKey,
-		Status: func() string {
-			switch string(status) {
-			case string(madmin.AccountEnabled), string(auth.AccountOn):
-				return auth.AccountOn
-			}
-			return auth.AccountOff
-		}(),
+	u, _, err := store.editStoredIdentity(ctx, cache, accessKey, regUser, func(stored *UserIdentity) error {
+		if stored.Credentials.IsTemp() || stored.Credentials.IsServiceAccount() {
+			return errIAMActionNotAllowed
+		}
+		stored.Credentials.Status = auth.AccountOff
+		if status == madmin.AccountEnabled {
+			stored.Credentials.Status = auth.AccountOn
+		}
+		return nil
 	})
-
-	if err := store.saveUserIdentity(ctx, accessKey, regUser, &uinfo); err != nil {
+	if errors.Is(err, errIAMIdentityGone) {
+		return updatedAt, errNoSuchUser
+	}
+	if err != nil {
 		return updatedAt, err
 	}
-
-	if err := cache.updateUserWithClaims(accessKey, uinfo); err != nil {
-		return updatedAt, err
-	}
-
-	return uinfo.UpdatedAt, nil
+	return u.UpdatedAt, nil
 }
 
 // AddServiceAccount - add a new service account
 func (store *IAMStoreSys) AddServiceAccount(ctx context.Context, cred auth.Credentials) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(cred.AccessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 
@@ -2732,10 +2914,12 @@ func (store *IAMStoreSys) AddServiceAccount(ctx context.Context, cred auth.Crede
 	}
 
 	u := newUserIdentity(cred)
-	err = store.saveUserIdentity(ctx, u.Credentials.AccessKey, svcUser, &u)
+	create := &iamIdentityCreate{UserIdentity: u}
+	err = store.saveIAMRevision(ctx, getUserIdentityPath(u.Credentials.AccessKey, svcUser), create)
 	if err != nil {
 		return updatedAt, err
 	}
+	u = create.UserIdentity
 
 	if err := cache.updateUserWithClaims(u.Credentials.AccessKey, u); err != nil {
 		// Persistence already replaced the credential. A failed refresh must
@@ -2753,15 +2937,39 @@ func (store *IAMStoreSys) UpdateServiceAccount(ctx context.Context, accessKey st
 	cache := store.lock()
 	defer store.unlock()
 
-	ui, ok := cache.iamUsersMap[accessKey]
-	if !ok || !ui.Credentials.IsServiceAccount() {
+	u, _, err := store.editStoredIdentity(ctx, cache, accessKey, svcUser, func(stored *UserIdentity) error {
+		if !stored.Credentials.IsServiceAccount() {
+			return errIAMIdentityGone
+		}
+		if opts.parentUser != "" && stored.Credentials.ParentUser != opts.parentUser {
+			// Not the account the caller was authorized for: it was
+			// deleted and created again for another parent meanwhile.
+			return errIAMIdentityGone
+		}
+		cr, err := updatedServiceAccountCredentials(ctx, accessKey, stored.Credentials, opts)
+		if err != nil {
+			return err
+		}
+		stored.Credentials = cr
+		return nil
+	})
+	if errors.Is(err, errIAMIdentityGone) {
 		return updatedAt, errNoSuchServiceAccount
 	}
-	cr := ui.Credentials
+	if err != nil {
+		return updatedAt, err
+	}
+	return u.UpdatedAt, nil
+}
+
+// updatedServiceAccountCredentials returns cr, the stored credential of
+// service account accessKey, with the edits of opts and a session token
+// signed again for them.
+func updatedServiceAccountCredentials(ctx context.Context, accessKey string, cr auth.Credentials, opts updateServiceAccountOpts) (auth.Credentials, error) {
 	currentSecretKey := cr.SecretKey
 	if opts.secretKey != "" {
 		if !auth.IsSecretKeyValid(opts.secretKey) {
-			return updatedAt, auth.ErrInvalidSecretKeyLength
+			return cr, auth.ErrInvalidSecretKeyLength
 		}
 		cr.SecretKey = opts.secretKey
 	}
@@ -2777,7 +2985,7 @@ func (store *IAMStoreSys) UpdateServiceAccount(ctx context.Context, accessKey st
 	if opts.expiration != nil {
 		expirationInUTC := opts.expiration.UTC()
 		if err := validateSvcExpirationInUTC(ctx, expirationInUTC); err != nil {
-			return updatedAt, err
+			return cr, err
 		}
 		cr.Expiration = expirationInUTC
 	}
@@ -2793,42 +3001,31 @@ func (store *IAMStoreSys) UpdateServiceAccount(ctx context.Context, accessKey st
 	case auth.AccountOn, auth.AccountOff:
 		cr.Status = opts.status
 	default:
-		return updatedAt, errors.New("unknown account status value")
+		return cr, errors.New("unknown account status value")
 	}
 
 	m, err := getClaimsFromTokenWithSecret(cr.SessionToken, currentSecretKey)
 	if err != nil {
-		return updatedAt, fmt.Errorf("unable to get svc acc claims: %v", err)
+		return cr, fmt.Errorf("unable to get svc acc claims: %v", err)
 	}
 
 	// Extracted session policy name string can be removed as its not useful
 	// at this point.
 	m.Delete(sessionPolicyNameExtracted)
 
-	nosp := opts.sessionPolicy == nil || opts.sessionPolicy.Version == "" && len(opts.sessionPolicy.Statements) == 0
-
-	// sessionPolicy is nil and there is embedded policy attached we remove
-	// embedded policy at that point.
-	if _, ok := m.Lookup(policy.SessionPolicyName); ok && nosp {
-		m.Delete(policy.SessionPolicyName)
-		m.Set(iamPolicyClaimNameSA(), inheritedPolicyType)
-	}
-
-	if opts.sessionPolicy != nil { // session policies is being updated
-		if err := opts.sessionPolicy.Validate(); err != nil {
-			return updatedAt, err
+	// A nil sessionPolicy is an edit that does not concern the policy, and
+	// the embedded one stays. Only a policy that was given, and is empty,
+	// removes it: the account then has all its parent is allowed, which is
+	// usually more.
+	if opts.sessionPolicy != nil {
+		policyBuf, err := marshalServiceAccountPolicy(opts.sessionPolicy)
+		if err != nil {
+			return cr, err
 		}
-
-		if opts.sessionPolicy.Version != "" && len(opts.sessionPolicy.Statements) > 0 {
-			policyBuf, err := json.Marshal(opts.sessionPolicy)
-			if err != nil {
-				return updatedAt, err
-			}
-
-			if len(policyBuf) > maxSVCSessionPolicySize {
-				return updatedAt, errSessionPolicyTooLarge
-			}
-
+		if len(policyBuf) == 0 {
+			m.Delete(policy.SessionPolicyName)
+			m.Set(iamPolicyClaimNameSA(), inheritedPolicyType)
+		} else {
 			// Overwrite session policy claims.
 			m.Set(policy.SessionPolicyName, base64.StdEncoding.EncodeToString(policyBuf))
 			m.Set(iamPolicyClaimNameSA(), embeddedPolicyType)
@@ -2837,21 +3034,11 @@ func (store *IAMStoreSys) UpdateServiceAccount(ctx context.Context, accessKey st
 
 	cr.SessionToken, err = auth.JWTSignWithAccessKey(accessKey, m.Map(), cr.SecretKey)
 	if err != nil {
-		return updatedAt, err
+		return cr, err
 	}
-
-	u := newUserIdentity(cr)
-	if err := store.saveUserIdentity(ctx, u.Credentials.AccessKey, svcUser, &u); err != nil {
-		return updatedAt, err
-	}
-
-	if err := cache.updateUserWithClaims(u.Credentials.AccessKey, u); err != nil {
-		delete(cache.iamUsersMap, accessKey)
-		cache.updatedAt = UTCNow()
-		return updatedAt, err
-	}
-
-	return u.UpdatedAt, nil
+	// The stored claims are those of the new token; the save extracts them.
+	cr.Claims = nil
+	return cr, nil
 }
 
 // ListTempAccounts - lists only temporary accounts from the cache.
@@ -2956,6 +3143,10 @@ func (store *IAMStoreSys) ListAccessKeys(ctx context.Context) ([]auth.Credential
 
 // AddUser - adds/updates long term user account to storage.
 func (store *IAMStoreSys) AddUser(ctx context.Context, accessKey string, ureq madmin.AddOrUpdateUserReq) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 
@@ -2995,20 +3186,14 @@ func (store *IAMStoreSys) UpdateUserSecretKey(ctx context.Context, accessKey, se
 	cache := store.lock()
 	defer store.unlock()
 
-	cache.updatedAt = time.Now()
-
-	ui, ok := cache.iamUsersMap[accessKey]
-	if !ok {
+	_, _, err := store.editStoredIdentity(ctx, cache, accessKey, regUser, func(stored *UserIdentity) error {
+		stored.Credentials.SecretKey = secretKey
+		return nil
+	})
+	if errors.Is(err, errIAMIdentityGone) {
 		return errNoSuchUser
 	}
-	cred := ui.Credentials
-	cred.SecretKey = secretKey
-	u := newUserIdentity(cred)
-	if err := store.saveUserIdentity(ctx, accessKey, regUser, &u); err != nil {
-		return err
-	}
-
-	return cache.updateUserWithClaims(accessKey, u)
+	return err
 }
 
 // GetSTSAndServiceAccounts - returns all STS and Service account credentials.
@@ -3034,87 +3219,162 @@ func (store *IAMStoreSys) getSTSAndServiceAccounts(cache *iamCache) []auth.Crede
 	return res
 }
 
-// UpdateUserIdentity - updates a user credential.
-func (store *IAMStoreSys) UpdateUserIdentity(ctx context.Context, cred auth.Credentials) error {
+// RefreshUserGroups sets the groups of the STS or service-account
+// credential that cred was read from to groups, on the record stored now
+// (see editStoredIdentity). Nothing else of the record changes. A
+// credential that is gone, expired or now has another parent, whose groups
+// the directory lookup did not compute, is left alone in storage and
+// dropped from the cache. It reports whether it wrote.
+func (store *IAMStoreSys) RefreshUserGroups(ctx context.Context, cred auth.Credentials, groups []string) (bool, error) {
 	cache := store.lock()
 	defer store.unlock()
 
-	cache.updatedAt = time.Now()
-
-	userType := regUser
-	if cred.IsServiceAccount() {
-		userType = svcUser
-	} else if cred.IsTemp() {
+	userType := svcUser
+	if !cred.IsServiceAccount() {
+		if !cred.IsTemp() {
+			return false, errInvalidArgument
+		}
 		userType = stsUser
 	}
-	ui := newUserIdentity(cred)
-	// Overwrite the user identity here. As store should be
-	// atomic, it shouldn't cause any corruption.
-	if err := store.saveUserIdentity(ctx, cred.AccessKey, userType, &ui); err != nil {
-		return err
+	_, unchanged, err := store.editStoredIdentity(ctx, cache, cred.AccessKey, userType, func(stored *UserIdentity) error {
+		if stored.Credentials.ParentUser != cred.ParentUser || stored.Credentials.IsExpired() {
+			return errIAMIdentityGone
+		}
+		if set.CreateStringSet(stored.Credentials.Groups...).Equals(set.CreateStringSet(groups...)) {
+			return errIAMIdentityUnchanged
+		}
+		stored.Credentials.Groups = groups
+		return nil
+	})
+	if errors.Is(err, errIAMIdentityGone) || errors.Is(err, errIAMStaleUpdate) {
+		return false, nil
 	}
+	if err != nil {
+		return false, err
+	}
+	return !unchanged, nil
+}
 
-	return cache.updateUserWithClaims(cred.AccessKey, ui)
+// editStoredIdentity applies edit to identity accessKey of userType as it
+// is stored now, under its revision lock (see iamIdentityEdit), and caches
+// the result. The caller holds the cache lock. When the identity is absent
+// or deleted in storage, or edit returns errIAMIdentityGone because it is
+// no longer the identity the edit addressed, errIAMIdentityGone is
+// returned; a replicated edit older than what is stored returns
+// errIAMStaleUpdate. Either way storage holds something else than the
+// cached copy, which is dropped, so a lookup loads what is stored.
+func (store *IAMStoreSys) editStoredIdentity(ctx context.Context, cache *iamCache, accessKey string, userType IAMUserType, edit func(u *UserIdentity) error) (UserIdentity, bool, error) {
+	op := &iamIdentityEdit{accessKey: accessKey, edit: edit}
+	err := store.saveIAMRevision(ctx, getUserIdentityPath(accessKey, userType), op)
+	if errors.Is(err, errIAMIdentityGone) || errors.Is(err, errIAMStaleUpdate) {
+		// Storage holds something else than the cached copy: drop it.
+		store.forgetCachedIdentity(cache, accessKey, userType)
+	}
+	if err != nil {
+		return UserIdentity{}, false, err
+	}
+	if err := cache.updateUserWithClaims(accessKey, op.UserIdentity); err != nil {
+		// Stored but not cached: a lookup loads it.
+		store.forgetCachedIdentity(cache, accessKey, userType)
+		return UserIdentity{}, false, err
+	}
+	return op.UserIdentity, op.unchanged, nil
+}
+
+// forgetCachedIdentity drops identity accessKey of userType from the cache;
+// a lookup then loads it from storage. Users and service accounts share a
+// map, so an entry of the other kind under the same key is kept.
+func (store *IAMStoreSys) forgetCachedIdentity(cache *iamCache, accessKey string, userType IAMUserType) {
+	switch userType {
+	case stsUser:
+		delete(cache.iamSTSAccountsMap, accessKey)
+	default:
+		if ui, ok := cache.iamUsersMap[accessKey]; ok && ui.Credentials.IsServiceAccount() == (userType == svcUser) {
+			delete(cache.iamUsersMap, accessKey)
+		}
+	}
+	cache.updatedAt = time.Now()
+	if store.group != nil {
+		store.group.Forget(accessKey)
+	}
+}
+
+func (store *IAMStoreSys) ensureDerivedParentLoaded(ctx context.Context, parentUser string, usersMap map[string]UserIdentity, userPolicyMap, stsPolicyMap *xsync.MapOf[string, MappedPolicy], retries int) error {
+	if parentUser == "" || parentUser == globalActiveCred.AccessKey {
+		return nil
+	}
+	_, parentIsRegular := usersMap[parentUser]
+	if !parentIsRegular && store.getUsersSysType() == MinIOUsersSysType {
+		err := store.loadUser(ctx, parentUser, regUser, usersMap)
+		if err != nil && !errors.Is(err, errNoSuchUser) && !errors.Is(err, errConfigNotFound) {
+			return err
+		}
+		_, parentIsRegular = usersMap[parentUser]
+	}
+	if retries > 0 {
+		// NOTE: we are not worried about loading errors from policies.
+		if parentIsRegular {
+			store.loadMappedPolicyWithRetry(ctx, parentUser, regUser, false, userPolicyMap, retries)
+		} else {
+			store.loadMappedPolicyWithRetry(ctx, parentUser, stsUser, false, stsPolicyMap, retries)
+		}
+		return nil
+	}
+	if parentIsRegular {
+		return store.loadMappedPolicy(ctx, parentUser, regUser, false, userPolicyMap)
+	}
+	return store.loadMappedPolicy(ctx, parentUser, stsUser, false, stsPolicyMap)
 }
 
 // LoadUser - attempts to load user info from storage and updates cache.
 func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error {
 	groupLoad := env.Get("_MINIO_IAM_GROUP_REFRESH", config.EnableOff) == config.EnableOn
 
-	newCachePopulate := func() (val any, err error) {
-		newCache := newIamCache()
+	newCachePopulate := func(ctx context.Context) (newCache *iamCache, err error) {
+		newCache = newIamCache()
 		newCache.revisions = store.revisionIndex()
+		policyKey := accessKey
 
 		// Check for service account first
-		store.loadUser(ctx, accessKey, svcUser, newCache.iamUsersMap)
-
-		svc, found := newCache.iamUsersMap[accessKey]
-		if found {
-			// Load parent user and mapped policies.
-			if store.getUsersSysType() == MinIOUsersSysType {
-				err = store.loadUser(ctx, svc.Credentials.ParentUser, regUser, newCache.iamUsersMap)
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, svc.Credentials.ParentUser, regUser, false, newCache.iamUserPolicyMap, 3)
-			} else {
-				// In case of LDAP the parent user's policy mapping needs to be loaded into sts map
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, svc.Credentials.ParentUser, stsUser, false, newCache.iamSTSPolicyMap, 3)
-			}
+		err = store.loadUser(ctx, accessKey, svcUser, newCache.iamUsersMap)
+		if err != nil && !errors.Is(err, errNoSuchUser) && !errors.Is(err, errConfigNotFound) {
+			return nil, err
 		}
 
-		if !found {
+		if svc, found := newCache.iamUsersMap[accessKey]; found {
+			policyKey = svc.Credentials.ParentUser
+			if err = store.ensureDerivedParentLoaded(ctx, policyKey, newCache.iamUsersMap, newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap, 3); err != nil {
+				return nil, err
+			}
+		} else {
 			err = store.loadUser(ctx, accessKey, regUser, newCache.iamUsersMap)
+			if err != nil && !errors.Is(err, errNoSuchUser) && !errors.Is(err, errConfigNotFound) {
+				return nil, err
+			}
 			if _, found = newCache.iamUsersMap[accessKey]; found {
 				// NOTE: we are not worried about loading errors from policies.
 				store.loadMappedPolicyWithRetry(ctx, accessKey, regUser, false, newCache.iamUserPolicyMap, 3)
-			}
-		}
-
-		// Check for STS account
-		var stsUserCred UserIdentity
-		if !found {
-			err = store.loadUser(ctx, accessKey, stsUser, newCache.iamSTSAccountsMap)
-			if stsUserCred, found = newCache.iamSTSAccountsMap[accessKey]; found {
-				// Load mapped policy
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadMappedPolicyWithRetry(ctx, stsUserCred.Credentials.ParentUser, stsUser, false, newCache.iamSTSPolicyMap, 3)
+			} else {
+				err = store.loadUser(ctx, accessKey, stsUser, newCache.iamSTSAccountsMap)
+				if stsUserCred, found := newCache.iamSTSAccountsMap[accessKey]; found {
+					policyKey = stsUserCred.Credentials.ParentUser
+					if err = store.ensureDerivedParentLoaded(ctx, policyKey, newCache.iamUsersMap, newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap, 3); err != nil {
+						return nil, err
+					}
+				} else {
+					return nil, err
+				}
 			}
 		}
 
 		// Load any associated policy definitions
-		pols, _ := newCache.iamUserPolicyMap.Load(accessKey)
-		for _, policy := range pols.toSlice() {
-			if _, found = newCache.iamPolicyDocsMap[policy]; !found {
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
-			}
-		}
-
-		pols, _ = newCache.iamSTSPolicyMap.Load(stsUserCred.Credentials.AccessKey)
-		for _, policy := range pols.toSlice() {
-			if _, found = newCache.iamPolicyDocsMap[policy]; !found {
-				// NOTE: we are not worried about loading errors from policies.
-				store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
+		for _, m := range []*xsync.MapOf[string, MappedPolicy]{newCache.iamUserPolicyMap, newCache.iamSTSPolicyMap} {
+			pols, _ := m.Load(policyKey)
+			for _, policy := range pols.toSlice() {
+				if _, ok := newCache.iamPolicyDocsMap[policy]; !ok {
+					// NOTE: we are not worried about loading errors from policies.
+					store.loadPolicyDocWithRetry(ctx, policy, newCache.iamPolicyDocsMap, 3)
+				}
 			}
 		}
 
@@ -3124,66 +3384,74 @@ func (store *IAMStoreSys) LoadUser(ctx context.Context, accessKey string) error 
 			newCache.buildUserGroupMemberships()
 		}
 
-		return newCache, err
+		return newCache, nil
 	}
 
-	var (
-		val any
-		err error
-	)
-	if store.group != nil {
-		val, err, _ = store.group.Do(accessKey, newCachePopulate)
-	} else {
-		val, err = newCachePopulate()
-	}
-
-	// Return error right away if any.
-	if err != nil {
-		if errors.Is(err, errNoSuchUser) || errors.Is(err, errConfigNotFound) {
-			return nil
+	load := func() (any, error) {
+		loadedAt := time.Now()
+		newCache, err := newCachePopulate(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return err
+
+		cache := store.lock()
+		defer store.unlock()
+
+		if cache.updatedAt.After(loadedAt) {
+			err = store.withIAMStorage(ctx, func(ctx context.Context) error {
+				newCache, err = newCachePopulate(ctx)
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		// We need to merge the new cache with the existing cache because the
+		// periodic IAM reload is partial. The periodic load here is to account.
+		newCache.iamGroupPolicyMap.Range(func(k string, v MappedPolicy) bool {
+			cache.iamGroupPolicyMap.Store(k, v)
+			return true
+		})
+
+		maps.Copy(cache.iamGroupsMap, newCache.iamGroupsMap)
+
+		maps.Copy(cache.iamPolicyDocsMap, newCache.iamPolicyDocsMap)
+
+		maps.Copy(cache.iamUserGroupMemberships, newCache.iamUserGroupMemberships)
+
+		newCache.iamUserPolicyMap.Range(func(k string, v MappedPolicy) bool {
+			cache.iamUserPolicyMap.Store(k, v)
+			return true
+		})
+
+		maps.Copy(cache.iamUsersMap, newCache.iamUsersMap)
+
+		maps.Copy(cache.iamSTSAccountsMap, newCache.iamSTSAccountsMap)
+
+		newCache.iamSTSPolicyMap.Range(func(k string, v MappedPolicy) bool {
+			cache.iamSTSPolicyMap.Store(k, v)
+			return true
+		})
+
+		cache.buildUserGroupMemberships()
+		cache.updatedAt = time.Now()
+		return nil, nil
 	}
 
-	newCache, ok := val.(*iamCache)
-	if !ok {
+	var err error
+	if store.group != nil {
+		_, err, _ = store.group.Do(accessKey, load)
+	} else {
+		_, err = load()
+	}
+	if errors.Is(err, errNoSuchUser) || errors.Is(err, errConfigNotFound) {
 		return nil
 	}
-
-	cache := store.lock()
-	defer store.unlock()
-
-	// We need to merge the new cache with the existing cache because the
-	// periodic IAM reload is partial. The periodic load here is to account.
-	newCache.iamGroupPolicyMap.Range(func(k string, v MappedPolicy) bool {
-		cache.iamGroupPolicyMap.Store(k, v)
-		return true
-	})
-
-	maps.Copy(cache.iamGroupsMap, newCache.iamGroupsMap)
-
-	maps.Copy(cache.iamPolicyDocsMap, newCache.iamPolicyDocsMap)
-
-	maps.Copy(cache.iamUserGroupMemberships, newCache.iamUserGroupMemberships)
-
-	newCache.iamUserPolicyMap.Range(func(k string, v MappedPolicy) bool {
-		cache.iamUserPolicyMap.Store(k, v)
-		return true
-	})
-
-	maps.Copy(cache.iamUsersMap, newCache.iamUsersMap)
-
-	maps.Copy(cache.iamSTSAccountsMap, newCache.iamSTSAccountsMap)
-
-	newCache.iamSTSPolicyMap.Range(func(k string, v MappedPolicy) bool {
-		cache.iamSTSPolicyMap.Store(k, v)
-		return true
-	})
-
-	cache.updatedAt = time.Now()
-
-	return nil
+	return err
 }
+
+var errTokenSigningKeyUnavailable = errors.New("token signing key unavailable")
 
 func extractJWTClaims(u UserIdentity) (jwtClaims *jwt.MapClaims, err error) {
 	keys := make([]string, 0, 3)
@@ -3195,7 +3463,7 @@ func extractJWTClaims(u UserIdentity) (jwtClaims *jwt.MapClaims, err error) {
 	if globalSiteReplicationSys.isEnabled() {
 		secretKey, err := getTokenSigningKey()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errTokenSigningKeyUnavailable, err)
 		}
 		keys = append(keys, secretKey)
 	}

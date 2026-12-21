@@ -450,7 +450,7 @@ const (
 	ErrAdminNoSecretKey
 
 	ErrIAMNotInitialized
-	ErrMultipartListingLegacy
+	ErrMultipartListingLegacy // Reserved: legacy uploads no longer block listing.
 	ErrMultipartListingIdentity
 	ErrSlowDown
 
@@ -2187,12 +2187,18 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		return ErrClientDisconnected
 	}
 
-	// Unwrap the error first
+	// IAM and configuration operations can join failures from multiple objects.
+	switch {
+	case errors.Is(err, errErasureReadQuorum), errors.Is(err, errLockReadQuorum):
+		return ErrSlowDownRead
+	case errors.Is(err, errErasureWriteQuorum), errors.Is(err, errLockWriteQuorum):
+		return ErrSlowDownWrite
+	}
+
+	// Match the remaining errors by their underlying value or type.
 	err = unwrapAll(err)
 
 	switch err {
-	case errMultipartListingLegacy:
-		apiErr = ErrMultipartListingLegacy
 	case errMultipartListingIdentity:
 		apiErr = ErrMultipartListingIdentity
 	case errCompleteMultipartChecksumMismatch, errCompleteMultipartChecksumTypeMismatch:
@@ -2227,6 +2233,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrInvalidRange
 	case errDataTooLarge:
 		apiErr = ErrEntityTooLarge
+	case errMetadataTooLarge:
+		apiErr = ErrMetadataTooLarge
 	case errDataTooSmall:
 		apiErr = ErrEntityTooSmall
 	case errAuthentication:
@@ -2243,10 +2251,6 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrAdminNoSecretKey
 	case errInvalidStorageClass:
 		apiErr = ErrInvalidStorageClass
-	case errErasureReadQuorum:
-		apiErr = ErrSlowDownRead
-	case errErasureWriteQuorum:
-		apiErr = ErrSlowDownWrite
 	case errMaxVersionsExceeded:
 		apiErr = ErrMaxVersionsExceeded
 	// SSE errors
@@ -2306,6 +2310,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrBucketMetadataNotInitialized
 	case hash.ErrInvalidChecksum:
 		apiErr = ErrInvalidChecksum
+	case hash.ErrIncompleteBody:
+		apiErr = ErrIncompleteBody
 	}
 
 	// Compression errors
@@ -2371,10 +2377,6 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrNoSuchUpload
 	case InvalidPart:
 		apiErr = ErrInvalidPart
-	case InsufficientWriteQuorum:
-		apiErr = ErrSlowDownWrite
-	case InsufficientReadQuorum:
-		apiErr = ErrSlowDownRead
 	case InvalidUploadIDKeyCombination:
 		apiErr = ErrNotImplemented
 	case MalformedUploadID:

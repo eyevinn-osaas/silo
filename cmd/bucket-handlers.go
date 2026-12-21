@@ -75,6 +75,7 @@ const (
 	xMinIOErrDescHeader = "x-minio-error-desc"
 
 	postPolicyBucketTagging = "tagging"
+	postPolicyFanOutList    = "x-minio-fanout-list"
 )
 
 // Check if there are buckets on server without corresponding entry in etcd backend and
@@ -319,6 +320,12 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// Whole-site mirrors check both existing inventories before issuing
+	// bucket mutations. Ordinary list responses stay unchanged.
+	if r.Header.Get("X-Silo-Mirror-Bucket") == "probe" {
+		w.Header().Set("X-Silo-Mirror-Bucket", mirrorReplayActive)
+	}
+
 	// If etcd, dns federation configured list buckets from etcd.
 	var bucketsInfo []BucketInfo
 	if globalDNSConfig != nil && globalBucketFederation {
@@ -355,6 +362,7 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 		// Set delimiter value for "s3:delimiter" policy conditionals.
 		r.Header.Set("delimiter", SlashSeparator)
 
+		conditions := newRequestConditions(r, "", cred, nil, nil)
 		n := 0
 		// Use the following trick to filter in place
 		// https://github.com/golang/go/wiki/SliceTricks#filter-in-place
@@ -364,7 +372,7 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 				Groups:          cred.Groups,
 				Action:          policy.ListBucketAction,
 				BucketName:      bucketInfo.Name,
-				ConditionValues: getConditionValues(r, "", cred),
+				ConditionValues: conditions.forEvaluation(""),
 				IsOwner:         owner,
 				ObjectName:      "",
 				Claims:          cred.Claims,
@@ -376,7 +384,7 @@ func (api objectAPIHandlers) ListBucketsHandler(w http.ResponseWriter, r *http.R
 				Groups:          cred.Groups,
 				Action:          policy.GetBucketLocationAction,
 				BucketName:      bucketInfo.Name,
-				ConditionValues: getConditionValues(r, "", cred),
+				ConditionValues: conditions.forEvaluation(""),
 				IsOwner:         owner,
 				ObjectName:      "",
 				Claims:          cred.Claims,
@@ -430,17 +438,31 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		return
 	}
 
-	// The max. XML contains 100000 object names (each at most 1024 bytes long) + XML overhead
-	const maxBodySize = 2 * 100000 * 1024
-
-	if r.ContentLength > maxBodySize {
+	if r.ContentLength > maxDeleteRequestSize {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
 	}
 
+	// Authenticate the document before decoding it. Authorization still runs
+	// separately for each object and version below.
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+	reqInfo.BucketName = bucket
+	reqInfo.ObjectName = ""
+	if s3Err := authenticateRequest(ctx, r, policy.DeleteObjectAction); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+	setVerifiedBodyLimit(r, maxDeleteRequestSize)
+
 	// Unmarshal list of keys to be deleted.
 	deleteObjectsReq := &DeleteObjectsRequest{}
-	if err := xmlDecoder(r.Body, deleteObjectsReq, maxBodySize); err != nil {
+	err := xmlDecoder(r.Body, deleteObjectsReq, maxDeleteRequestSize)
+	tooManyObjects := errors.Is(err, errTooManyDeleteObjects)
+	if err != nil && !tooManyObjects {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -457,19 +479,7 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 
 	deleteObjectsFn := objectAPI.DeleteObjects
 
-	reqInfo := logger.GetReqInfo(ctx)
-	if reqInfo == nil {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
-		return
-	}
-	reqInfo.BucketName = bucket
-	reqInfo.ObjectName = ""
-	if s3Err := authenticateRequest(ctx, r, policy.DeleteObjectAction); s3Err != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-		return
-	}
-	// Return Malformed XML as S3 spec if the number of objects is empty.
-	if len(deleteObjectsReq.Objects) == 0 || len(deleteObjectsReq.Objects) > maxDeleteList {
+	if len(deleteObjectsReq.Objects) == 0 || tooManyObjects {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedXML), r.URL)
 		return
 	}
@@ -478,15 +488,11 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	getObjectInfoFn := objectAPI.GetObjectInfo
 
 	var (
-		hasLockEnabled bool
-		dsc            ReplicateDecision
-		goi            ObjectInfo
-		gerr           error
+		dsc  ReplicateDecision
+		goi  ObjectInfo
+		gerr error
 	)
 	replicateDeletes := hasReplicationRules(ctx, bucket, deleteObjectsReq.Objects)
-	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); rcfg.LockEnabled {
-		hasLockEnabled = true
-	}
 
 	type deleteResult struct {
 		delInfo DeletedObject
@@ -494,13 +500,28 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 
 	deleteResults := make([]deleteResult, len(deleteObjectsReq.Objects))
+	duplicateOf := make(map[int]int)
 
-	vc, _ := globalBucketVersioningSys.Get(bucket)
+	vc, rcfg, metaErr := checkBucketDeleteMetadata(bucket)
+	if metaErr != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, metaErr), r.URL)
+		return
+	}
+	lockedNullDelete := func(obj ObjectToDelete) bool {
+		return obj.VersionID == "" && rcfg.LockEnabled && !vc.PrefixEnabled(obj.ObjectName)
+	}
+	authCtx := withObjectConditions(ctx, r)
 	oss := make([]*objSweeper, len(deleteObjectsReq.Objects))
 	for index, object := range deleteObjectsReq.Objects {
 		reqInfo.ObjectName = object.ObjectName
 		reqInfo.VersionID = object.VersionID
-		if apiErrCode := authorizeRequest(ctx, r, deleteObjectAction(object.VersionID)); apiErrCode != ErrNone {
+		var apiErrCode APIErrorCode
+		if hasReservedDirSuffix(object.ObjectName) {
+			apiErrCode = ErrInvalidObjectName
+		} else {
+			apiErrCode = authorizeRequest(authCtx, r, deleteObjectAction(object.VersionID))
+		}
+		if apiErrCode != ErrNone {
 			apiErr := errorCodes.ToAPIErr(apiErrCode)
 			deleteResults[index].errInfo = DeleteError{
 				Code:      apiErr.Code,
@@ -523,13 +544,32 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			}
 		}
 
+		// All deletes on directory objects needs to be for `nullVersionID`.
+		// Decide this before the lookup below, so that the retention check
+		// reads the version the delete removes.
+		if isDirObject(object.ObjectName) && object.VersionID == "" {
+			object.VersionID = nullVersionID
+		}
+
 		opts := ObjectOptions{
 			VersionID:        object.VersionID,
 			Versioned:        vc.PrefixEnabled(object.ObjectName),
 			VersionSuspended: vc.Suspended(),
 		}
 
-		if replicateDeletes || object.VersionID != "" && hasLockEnabled || !globalTierConfigMgr.Empty() {
+		// Every physical version delete checks the version's own protection
+		// under its mutation lock. Bucket metadata may be stale or unavailable
+		// and cannot establish that a stored version is unprotected.
+		if object.VersionID != "" || lockedNullDelete(object) {
+			if first, ok := objectsToDelete[object]; ok {
+				duplicateOf[index] = first
+			} else {
+				objectsToDelete[object] = index
+			}
+			continue
+		}
+
+		if replicateDeletes || !globalTierConfigMgr.Empty() {
 			if !globalTierConfigMgr.Empty() && object.VersionID == "" && opts.VersionSuspended {
 				opts.VersionID = nullVersionID
 			}
@@ -539,11 +579,6 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 		if !globalTierConfigMgr.Empty() {
 			oss[index] = newObjSweeper(bucket, object.ObjectName).WithVersion(opts.VersionID).WithVersioning(opts.Versioned, opts.VersionSuspended)
 			oss[index].SetTransitionState(goi.TransitionedObject)
-		}
-
-		// All deletes on directory objects needs to be for `nullVersionID`
-		if isDirObject(object.ObjectName) && object.VersionID == "" {
-			object.VersionID = nullVersionID
 		}
 
 		if replicateDeletes {
@@ -563,21 +598,10 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 				object.ReplicateDecisionStr = dsc.String()
 			}
 		}
-		if object.VersionID != "" && hasLockEnabled {
-			if err := enforceRetentionBypassForDelete(ctx, r, bucket, object, goi, gerr); err != nil {
-				apiErr := toAPIError(ctx, err)
-				deleteResults[index].errInfo = DeleteError{
-					Code:      apiErr.Code,
-					Message:   apiErr.Description,
-					Key:       object.ObjectName,
-					VersionID: object.VersionID,
-				}
-				continue
-			}
-		}
-
 		// Avoid duplicate objects, we use map to filter them out.
-		if _, ok := objectsToDelete[object]; !ok {
+		if first, ok := objectsToDelete[object]; ok {
+			duplicateOf[index] = first
+		} else {
 			objectsToDelete[object] = index
 		}
 	}
@@ -594,12 +618,75 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 
 	// Disable timeouts and cancellation
 	ctx = bgContext(ctx)
+	authCtx = bgContext(authCtx)
 
 	deleteList := toNames(objectsToDelete)
-	dObjects, errs := deleteObjectsFn(ctx, bucket, deleteList, ObjectOptions{
-		PrefixEnabledFn:  vc.PrefixEnabled,
-		VersionSuspended: vc.Suspended(),
-	})
+	dObjects := make([]DeletedObject, len(deleteList))
+	errs := make([]error, len(deleteList))
+	bulk := make([]ObjectToDelete, 0, len(deleteList))
+	bulkIndex := make([]int, 0, len(deleteList))
+	for i, object := range deleteList {
+		if object.VersionID == "" && !lockedNullDelete(object) {
+			bulk = append(bulk, object)
+			bulkIndex = append(bulkIndex, i)
+			continue
+		}
+		reqInfo.ObjectName, reqInfo.VersionID = object.ObjectName, object.VersionID
+		opts := ObjectOptions{
+			VersionID:             object.VersionID,
+			Versioned:             vc.PrefixEnabled(object.ObjectName),
+			VersionSuspended:      vc.Suspended(),
+			RefuseLockedOverwrite: lockedNullDelete(object),
+		}
+		index := objectsToDelete[object]
+		if !globalTierConfigMgr.Empty() {
+			sweepVID := object.VersionID
+			if sweepVID == "" && opts.VersionSuspended {
+				sweepVID = nullVersionID
+			}
+			oss[index] = newObjSweeper(bucket, object.ObjectName).WithVersion(sweepVID).WithVersioning(opts.Versioned, opts.VersionSuspended)
+		}
+		opts.SetEvalRetentionBypassFn(func(oi ObjectInfo, err error) error {
+			checkObj := object
+			if checkObj.VersionID == "" {
+				checkObj.VersionID = nullVersionID
+			}
+			return enforceRetentionBypassForDelete(authCtx, r, bucket, checkObj, oi, err)
+		})
+		opts.SetEvalMetadataFn(func(oi *ObjectInfo, err error) (ReplicateDecision, error) {
+			if err == nil && oss[index] != nil {
+				oss[index].SetTransitionState(oi.TransitionedObject)
+			}
+			if replicateDeletes {
+				return checkReplicateDelete(ctx, bucket, object, *oi, opts, err), nil
+			}
+			return ReplicateDecision{}, nil
+		})
+		// DeleteObject merges protection across pools before evaluating these
+		// callbacks and holds the same lock as retention and legal-hold writes.
+		oi, err := objectAPI.DeleteObject(ctx, bucket, object.ObjectName, opts)
+		delObj := DeletedObject{
+			ObjectName:        object.ObjectName,
+			VersionID:         object.VersionID,
+			ReplicationState:  oi.ReplicationState(),
+			DeleteMarkerMTime: DeleteMarkerMTime{oi.ModTime},
+		}
+		if object.VersionID == "" && oi.DeleteMarker {
+			delObj.DeleteMarker = true
+			delObj.DeleteMarkerVersionID = oi.VersionID
+		}
+		dObjects[i] = delObj
+		errs[i] = err
+	}
+	if len(bulk) > 0 {
+		deleted, bulkErrs := deleteObjectsFn(ctx, bucket, bulk, ObjectOptions{
+			PrefixEnabledFn:  vc.PrefixEnabled,
+			VersionSuspended: vc.Suspended(),
+		})
+		for i, index := range bulkIndex {
+			dObjects[index], errs[index] = deleted[i], bulkErrs[i]
+		}
+	}
 
 	// Are all objects saying bucket not found?
 	if isAllBucketsNotFound(errs) {
@@ -608,23 +695,22 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 
 	for i := range errs {
-		// DeleteMarkerVersionID is not used specifically to avoid
-		// lookup errors, since DeleteMarkerVersionID is only
-		// created during DeleteMarker creation when client didn't
-		// specify a versionID.
-		objToDel := ObjectToDelete{
-			ObjectV: ObjectV{
-				ObjectName: decodeDirObject(dObjects[i].ObjectName),
-				VersionID:  dObjects[i].VersionID,
-			},
-			VersionPurgeStatus:            dObjects[i].VersionPurgeStatus(),
-			VersionPurgeStatuses:          dObjects[i].ReplicationState.VersionPurgeStatusInternal,
-			DeleteMarkerReplicationStatus: dObjects[i].ReplicationState.ReplicationStatusInternal,
-			ReplicateDecisionStr:          dObjects[i].ReplicationState.ReplicateDecisionStr,
-		}
-		dindex := objectsToDelete[objToDel]
+		// Match by the input identity: replication decisions may have changed
+		// under the mutation lock, and a missing version has no stored identity.
+		dindex := objectsToDelete[deleteList[i]]
 		if errs[i] == nil || isErrObjectNotFound(errs[i]) || isErrVersionNotFound(errs[i]) {
-			if replicateDeletes {
+			// A missing key or version is an idempotent success. Discard any
+			// provisional marker ID and replication state, preserving just
+			// the requested identity and the same NoOP event as single DELETE.
+			if errs[i] != nil || dObjects[i].noOp {
+				deleteResults[dindex].delInfo = DeletedObject{
+					ObjectName: deleteList[i].ObjectName,
+					VersionID:  deleteList[i].VersionID,
+					noOp:       true,
+				}
+				continue
+			}
+			if replicateDeletes && deleteList[i].VersionID == "" && !lockedNullDelete(deleteList[i]) {
 				dObjects[i].ReplicationState = deleteList[i].ReplicationState()
 			}
 			deleteResults[dindex].delInfo = dObjects[i]
@@ -638,20 +724,28 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			VersionID: deleteList[i].VersionID,
 		}
 	}
+	for index, first := range duplicateOf {
+		deleteResults[index] = deleteResults[first]
+	}
 
 	// Generate response
 	deleteErrors := make([]DeleteError, 0, len(deleteObjectsReq.Objects))
 	deletedObjects := make([]DeletedObject, 0, len(deleteObjectsReq.Objects))
-	for _, deleteResult := range deleteResults {
+	eventObjects := make([]DeletedObject, 0, len(deleteObjectsReq.Objects))
+	for index, deleteResult := range deleteResults {
+		// Storage normalizes a directory to the null version. The response
+		// retains the caller's version identity, including an explicit null.
+		if isDirObject(deleteObjectsReq.Objects[index].ObjectName) {
+			deleteResult.delInfo.VersionID = deleteObjectsReq.Objects[index].VersionID
+			deleteResult.errInfo.VersionID = deleteObjectsReq.Objects[index].VersionID
+		}
 		if deleteResult.errInfo.Code != "" {
 			deleteErrors = append(deleteErrors, deleteResult.errInfo)
 		} else {
-			// All deletes on directory objects was with `nullVersionID`.
-			// Remove it from response.
-			if isDirObject(deleteResult.delInfo.ObjectName) && deleteResult.delInfo.VersionID == nullVersionID {
-				deleteResult.delInfo.VersionID = ""
-			}
 			deletedObjects = append(deletedObjects, deleteResult.delInfo)
+			if _, duplicate := duplicateOf[index]; !duplicate {
+				eventObjects = append(eventObjects, deleteResult.delInfo)
+			}
 		}
 	}
 
@@ -660,12 +754,13 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 
 	// Write success response.
 	writeSuccessResponseXML(w, encodedSuccessResponse)
-	for _, dobj := range deletedObjects {
+	for _, dobj := range eventObjects {
 		if dobj.ObjectName == "" {
 			continue
 		}
 
-		if replicateDeletes && (dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus() == replication.VersionPurgePending) {
+		if replicateDeletes && dobj.ReplicationState.ReplicateDecisionStr != "" &&
+			(dobj.DeleteMarkerReplicationStatus() == replication.Pending || dobj.VersionPurgeStatus().Pending()) {
 			// copy so we can re-add null ID.
 			dobj := dobj
 			if isDirObject(dobj.ObjectName) && dobj.VersionID == "" {
@@ -686,7 +781,9 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 			DeleteMarker: dobj.DeleteMarker,
 		}
 
-		if objInfo.DeleteMarker {
+		if dobj.noOp {
+			eventName = event.ObjectRemovedNoOP
+		} else if objInfo.DeleteMarker {
 			objInfo.VersionID = dobj.DeleteMarkerVersionID
 			eventName = event.ObjectRemovedDeleteMarkerCreated
 		}
@@ -703,12 +800,59 @@ func (api objectAPIHandlers) DeleteMultipleObjectsHandler(w http.ResponseWriter,
 	}
 
 	// Clean up transitioned objects from remote tier
-	for _, os := range oss {
-		if os == nil { // skip objects that weren't deleted due to invalid versionID etc.
+	for index, os := range oss {
+		if os == nil || deleteResults[index].errInfo.Code != "" { // Sweep only successful deletions.
 			continue
 		}
 		os.Sweep()
 	}
+}
+
+// checkExistingBucketLock verifies a protected CreateBucket retry against
+// the stored configuration. Apply legacy files in memory to avoid migrating
+// an existing bucket as a side effect of the retry.
+func checkExistingBucketLock(ctx context.Context, obj ObjectLayer, bucket string) APIError {
+	lockCtx, unlock, err := lockBucketMetadata(ctx, obj, bucket)
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	var published bool
+	defer func() {
+		unlock()
+		if published && globalIsDistErasure {
+			globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+		}
+	}()
+	meta, err := readBucketMetadata(lockCtx, obj, bucket)
+	if err != nil && !errors.Is(err, errConfigNotFound) {
+		return toAPIError(ctx, err)
+	}
+	legacy := meta.Created.IsZero()
+	if legacy {
+		meta.Name = bucket
+		configs, err := meta.getAllLegacyConfigs(lockCtx, obj)
+		if err != nil {
+			return toAPIError(ctx, err)
+		}
+		meta.applyLegacyConfigs(configs)
+	}
+	locked, err := meta.hasFullObjectLock()
+	if err != nil {
+		return toAPIError(ctx, err)
+	}
+	if !locked {
+		return errorCodes.ToAPIErr(ErrObjectLockConfigurationNotAllowed)
+	}
+	// An earlier ForceCreate can have committed but lost both its replies
+	// and the immediate readback. Make object writers see the protection
+	// we just verified. Keep legacy retries free of peer-triggered migration.
+	if !legacy {
+		if err := meta.publishStored(lockCtx, obj, bucket); err != nil {
+			return toAPIError(ctx, err)
+		}
+		published = true
+	}
+	return noError
 }
 
 // PutBucketHandler - PUT Bucket
@@ -758,6 +902,13 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		if code := authorizeMirrorReplay(ctx, r, bucket, "", policy.CreateBucketAction); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+	}
+
 	if objectLockEnabled {
 		// Creating a bucket with locking requires the user having more permissions
 		for _, action := range []policy.Action{policy.PutBucketObjectLockConfigurationAction, policy.PutBucketVersioningAction} {
@@ -788,9 +939,39 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 		internalLogIf(ctx, fmt.Errorf("Please avoid creating more buckets %d beyond recommended %d", currBuckets+1, maxBuckets), logger.WarningKind)
 	}
 
+	// A protected S3 create must use the ordinary volume checks under the
+	// bucket name lock. Force can accept a verified duplicate, but must
+	// never adopt its metadata as an import or replication request would.
 	opts := MakeBucketOptions{
 		LockEnabled: objectLockEnabled,
-		ForceCreate: forceCreate,
+		ForceCreate: forceCreate && !objectLockEnabled,
+	}
+
+	checkCreate := func(err error, allowLockedRetry bool) bool {
+		if err == nil {
+			return true
+		}
+		_, exists := err.(BucketExists)
+		if exists && opts.LockEnabled {
+			if apiErr := checkExistingBucketLock(ctx, objectAPI, bucket); apiErr.Code != "" {
+				writeErrorResponse(ctx, w, apiErr, r.URL)
+				return false
+			}
+			if allowLockedRetry {
+				// Replication also requires makeLocalBucket to confirm the creation time.
+				if opts.CreatedAt.IsZero() && globalSiteReplicationSys.isEnabled() {
+					writeErrorResponse(ctx, w, toAPIError(ctx, errSRBucketConflict), r.URL)
+					return false
+				}
+				return true
+			}
+		}
+		if exists && globalDNSConfig == nil {
+			// Reconcile the existing bucket only after checking the requested protection.
+			globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
+		}
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return false
 	}
 
 	if globalDNSConfig != nil {
@@ -800,22 +981,19 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			// exists elsewhere
 			if err == dns.ErrNoEntriesFound || err == dns.ErrNotImplemented {
 				// Proceed to creating a bucket.
-				if err = objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				createErr := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts)
+				if !checkCreate(createErr, forceCreate) {
 					return
 				}
 
 				if err = globalDNSConfig.Put(bucket); err != nil {
-					objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
-						Force:      true,
-						SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
-					})
+					// Never roll back a verified retry or a replicated bucket.
+					if createErr == nil && !globalSiteReplicationSys.isEnabled() {
+						objectAPI.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{Force: true})
+					}
 					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 					return
 				}
-
-				// Load updated bucket metadata into memory.
-				globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 
 				// Make sure to add Location information here only for bucket
 				w.Header().Set(xhttp.Location, pathJoin(SlashSeparator, bucket))
@@ -824,6 +1002,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 				sendEvent(eventArgs{
 					EventName:    event.BucketCreated,
+					mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 					BucketName:   bucket,
 					ReqParams:    extractReqParams(r),
 					RespElements: extractRespElements(w),
@@ -836,33 +1015,23 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
-		apiErr := ErrBucketAlreadyExists
 		if !globalDomainIPs.Intersection(set.CreateStringSet(getHostsSlice(sr)...)).IsEmpty() {
-			apiErr = ErrBucketAlreadyOwnedByYou
+			checkCreate(BucketExists{Bucket: bucket}, false)
+			return
 		}
 		// No IPs seem to intersect, this means that bucket exists but has
 		// different IP addresses perhaps from a different deployment.
 		// bucket names are globally unique in federation at a given
 		// path prefix, name collision is not allowed. Return appropriate error.
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(apiErr), r.URL)
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrBucketAlreadyExists), r.URL)
 		return
 	}
 
 	// Proceed to creating a bucket.
-	if err := objectAPI.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); ok {
-			// Though bucket exists locally, we send the site-replication
-			// hook to ensure all sites have this bucket. If the hook
-			// succeeds, the client will still receive a bucket exists
-			// message.
-			globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts)
-		}
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	err := globalSiteReplicationSys.makeLocalBucket(ctx, objectAPI, bucket, &opts)
+	if !checkCreate(err, forceCreate) {
 		return
 	}
-
-	// Load updated bucket metadata into memory.
-	globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
 
 	// Call site replication hook
 	replLogIf(ctx, globalSiteReplicationSys.MakeBucketHook(ctx, bucket, opts))
@@ -874,6 +1043,7 @@ func (api objectAPIHandlers) PutBucketHandler(w http.ResponseWriter, r *http.Req
 
 	sendEvent(eventArgs{
 		EventName:    event.BucketCreated,
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		BucketName:   bucket,
 		ReqParams:    extractReqParams(r),
 		RespElements: extractRespElements(w),
@@ -927,7 +1097,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	}
 
 	bucket := mux.Vars(r)["bucket"]
-	resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+	resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 	if err != nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
 		return
@@ -957,10 +1127,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	const mapEntryOverhead = 200
 
 	var (
-		reader        io.Reader
-		actualSize    int64 = -1
-		fileName      string
-		fanOutEntries = make([]minio.PutObjectFanOutEntry, 0, 100)
+		reader         io.Reader
+		actualSize     int64 = -1
+		fileName       string
+		fanOutLists    []string
+		fanOutListSize int64
 	)
 
 	maxParts := 1000
@@ -1010,23 +1181,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 		headerLen += int64(len(name)) + int64(len(fileName))
 		if name != "file" {
-			if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey("x-minio-fanout-list") {
-				dec := json.NewDecoder(part)
-
-				// while the array contains values
-				for dec.More() {
-					var m minio.PutObjectFanOutEntry
-					if err := dec.Decode(&m); err != nil {
-						part.Close()
-						apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-						apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-						writeErrorResponse(ctx, w, apiErr, r.URL)
-						return
-					}
-					fanOutEntries = append(fanOutEntries, m)
-				}
-				part.Close()
-				continue
+			key := http.CanonicalHeaderKey(name)
+			isFanOut := key == http.CanonicalHeaderKey(postPolicyFanOutList)
+			if isFanOut {
+				// Repeated lists share one form field's byte limit.
+				maxMemoryBytes = min(maxMemoryBytes, maxFormFieldSize-fanOutListSize)
 			}
 
 			buf := bytebufferpool.Get()
@@ -1035,29 +1194,25 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			value := buf.String()
 			buf.Reset()
 			bytebufferpool.Put(buf)
-			part.Close()
 
 			if err != nil && err != io.EOF {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
 				return
 			}
-			maxMemoryBytes -= n
-			if maxMemoryBytes < 0 {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
+			if n > maxMemoryBytes || n > maxFormFieldSize {
+				// Closing an oversized part would drain the rest of it.
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, multipart.ErrMessageTooLarge), r.URL)
 				return
 			}
-			if n > maxFormFieldSize {
-				apiErr := errorCodes.ToAPIErr(ErrMalformedPOSTRequest)
-				apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, multipart.ErrMessageTooLarge)
-				writeErrorResponse(ctx, w, apiErr, r.URL)
-				return
-			}
+			part.Close()
 			headerLen += n
-			formValues[http.CanonicalHeaderKey(name)] = append(formValues[http.CanonicalHeaderKey(name)], value)
+			if isFanOut {
+				// Keep the raw lists separate until the policy signature is verified.
+				fanOutListSize += n
+				fanOutLists = append(fanOutLists, value)
+				continue
+			}
+			formValues[key] = append(formValues[key], value)
 			continue
 		}
 
@@ -1130,7 +1285,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		// by the filename attribute passed in multipart
 		formValues.Set("Key", strings.ReplaceAll(formValues.Get("Key"), "${filename}", fileName))
 	}
-	object := trimLeadingSlash(formValues.Get("Key"))
 
 	successRedirect := formValues.Get("success_action_redirect")
 	successStatus := formValues.Get("success_action_status")
@@ -1143,6 +1297,11 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 	}
 
+	if !globalIsTLS && (crypto.SSEC.IsRequested(formValues) || crypto.SSECopy.IsRequested(formValues)) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInsecureSSECustomerRequest), r.URL)
+		return
+	}
+
 	// Verify policy signature.
 	cred, errCode := doesPolicySignatureMatch(formValues)
 	if errCode != ErrNone {
@@ -1150,35 +1309,96 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	if len(fanOutEntries) > 0 {
-		// Once signature is validated, check if the user has
-		// explicit permissions for the user.
-		if !globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectFanOutAction,
-			ConditionValues: getConditionValues(r, "", cred),
-			BucketName:      bucket,
-			ObjectName:      object,
-			IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
-			Claims:          cred.Claims,
-		}) {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+	// Audit and notify using the same form signer as the policy check.
+	owner := globalActiveCred.AccessKey == cred.AccessKey
+	region := globalSite.Region()
+	reqInfo := logger.GetReqInfo(ctx)
+	reqInfo.Lock()
+	reqInfo.Cred = cred
+	reqInfo.Owner = owner
+	reqInfo.Region = region
+	reqInfo.Unlock()
+
+	// Check the expanded policy key before trimLeadingSlash can remove dot segments.
+	formKey := formValues.Get("Key")
+	if hasBadPathComponent(formKey) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
+	object := trimLeadingSlash(formKey)
+	if hasReservedDirSuffix(object) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+		return
+	}
+
+	entries, err := decodeFanOutEntries(fanOutLists)
+	if err != nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrMalformedPOSTRequest, err), r.URL)
+		return
+	}
+
+	metadata := make(map[string]string)
+	if err := extractMetadataFromMime(ctx, textproto.MIMEHeader(formValues), metadata); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	// Only the tagging XML supplies tags for a single upload. Fan-out
+	// destinations have their own metadata and tags.
+	delete(metadata, xhttp.AmzObjectTagging)
+	if tagging := formValues.Get(postPolicyBucketTagging); len(entries) == 0 && tagging != "" {
+		objTags, err := tags.ParseObjectXML(strings.NewReader(tagging))
+		if err != nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedPOSTRequest), r.URL)
 			return
 		}
-	} else {
-		// Once signature is validated, check if the user has
-		// explicit permissions for the user.
-		if !globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectAction,
-			ConditionValues: getConditionValues(r, "", cred),
-			BucketName:      bucket,
-			ObjectName:      object,
-			IsOwner:         globalActiveCred.AccessKey == cred.AccessKey,
-			Claims:          cred.Claims,
-		}) {
+		metadata[xhttp.AmzObjectTagging] = objTags.String()
+	}
+
+	conditions := newPostUploadConditions(r, cred, formValues)
+	authArgs := policy.Args{
+		AccountName: cred.AccessKey,
+		Groups:      cred.Groups,
+		BucketName:  bucket,
+		IsOwner:     owner,
+		Claims:      cred.Claims,
+	}
+	actions := []policy.Action{policy.PutObjectAction}
+	if len(entries) > 0 {
+		actions[0] = policy.PutObjectFanOutAction
+	}
+	// Only explicit lock fields require extra permissions. Inheriting the
+	// bucket's default retention is part of the write itself.
+	if objectlock.IsObjectLockRetentionRequested(formValues) {
+		actions = append(actions, policy.PutObjectRetentionAction)
+	}
+	if objectlock.IsObjectLockLegalHoldRequested(formValues) {
+		actions = append(actions, policy.PutObjectLegalHoldAction)
+	}
+	isAllowed := func(key string, metadata map[string]string, destination bool) bool {
+		authArgs.ObjectName = key
+		authArgs.ConditionValues = conditions.forPostUpload(metadata)
+		for _, action := range actions {
+			authArgs.Action = action
+			if !globalIAMSys.IsAllowed(authArgs) {
+				return false
+			}
+		}
+		// A fan-out form key authorizes the request, but only the actual
+		// destinations store tags.
+		if destination && metadata[xhttp.AmzObjectTagging] != "" {
+			authArgs.Action = policy.PutObjectTaggingAction
+			return globalIAMSys.IsAllowed(authArgs)
+		}
+		return true
+	}
+	if len(entries) == 0 && !isAllowed(object, metadata, true) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+	// The form key must be authorized for each object's conditions too.
+	fanOutEntries := prepareFanOutObjects(ctx, entries)
+	for _, dst := range fanOutEntries {
+		if !isAllowed(object, dst.Metadata, false) {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 			return
 		}
@@ -1194,6 +1414,56 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 	if err != nil {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidDigest), r.URL)
 		return
+	}
+
+	var lengthRange contentLengthRange
+	// Handle policy if it is set.
+	if len(policyBytes) > 0 {
+		postPolicyForm, err := parsePostPolicyForm(bytes.NewReader(policyBytes))
+		if err != nil {
+			errAPI := errorCodes.ToAPIErr(ErrPostPolicyConditionInvalidFormat)
+			errAPI.Description = fmt.Sprintf("%s '(%s)'", errAPI.Description, err)
+			writeErrorResponse(ctx, w, errAPI, r.URL)
+			return
+		}
+
+		// Make sure formValues adhere to policy restrictions.
+		if err = checkPostPolicy(formValues, postPolicyForm, entries); err != nil {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
+			return
+		}
+
+		lengthRange = postPolicyForm.Conditions.ContentLengthRange
+	} else if len(entries) > 0 || objectlock.IsObjectLockRequested(formValues) {
+		// Fan-out and explicit lock fields must be covered by a signed POST policy.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+
+	// Authorize all destinations before starting the first batch of writes.
+	for _, dst := range fanOutEntries {
+		if !isAllowed(dst.Key, dst.Metadata, true) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+			return
+		}
+	}
+
+	if len(fanOutEntries) == 0 {
+		if err := checkMetadataSize(metadata); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
+		// Count the file before encryption. A streamed form's Content-Length
+		// includes MIME framing, so charge only bytes read from the file part.
+		limit, err := checkBucketQuotaHard(ctx, bucket, max(actualSize, 0))
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if actualSize < 0 && limit > 0 {
+			reader = io.TeeReader(reader, &bucketQuotaBudget{bucket: bucket, limit: limit})
+		}
 	}
 
 	var forceMD5 []byte
@@ -1224,37 +1494,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		}
 	}
 
-	// Handle policy if it is set.
-	if len(policyBytes) > 0 {
-		postPolicyForm, err := parsePostPolicyForm(bytes.NewReader(policyBytes))
-		if err != nil {
-			errAPI := errorCodes.ToAPIErr(ErrPostPolicyConditionInvalidFormat)
-			errAPI.Description = fmt.Sprintf("%s '(%s)'", errAPI.Description, err)
-			writeErrorResponse(ctx, w, errAPI, r.URL)
-			return
-		}
-
-		// Make sure formValues adhere to policy restrictions.
-		if err = checkPostPolicy(formValues, postPolicyForm); err != nil {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErrWithErr(ErrAccessDenied, err), r.URL)
-			return
-		}
-
-		// Ensure that the object size is within expected range, also the file size
-		// should not exceed the maximum single Put size (5 GiB)
-		lengthRange := postPolicyForm.Conditions.ContentLengthRange
-		if lengthRange.Valid {
-			hashReader.SetExpectedMin(lengthRange.Min)
-			hashReader.SetExpectedMax(lengthRange.Max)
-		}
-	}
-
-	// Extract metadata to be saved from received Form.
-	metadata := make(map[string]string)
-	err = extractMetadataFromMime(ctx, textproto.MIMEHeader(formValues), metadata)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
+	if lengthRange.Valid {
+		hashReader.SetExpectedMin(lengthRange.Min)
+		hashReader.SetExpectedMax(lengthRange.Max)
 	}
 
 	rawReader := hashReader
@@ -1273,27 +1515,28 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
 		return
 	}
-	if isDirObject(object) {
-		if _, _, _, s3Err := checkPutObjectLockAllowed(ctx, r, bucket, object, objectAPI.GetObjectInfo, ErrNone, ErrNone, false); s3Err != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
-			return
-		}
+	// Use the same form fields for Object Lock as for policy evaluation.
+	lockReq := r.WithContext(ctx)
+	lockReq.Header = formValues
+	if s3Err := applyPostObjectLock(lockReq, bucket, object, objectAPI.GetObjectInfo, metadata); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
 	}
 	opts.WantChecksum = checksum
 
 	fanOutOpts := fanOutOptions{Checksum: checksum}
-	if crypto.Requested(formValues) {
-		if crypto.SSECopy.IsRequested(r.Header) {
+	if crypto.Requested(formValues) || crypto.SSECopy.IsRequested(formValues) || crypto.SSECopy.IsRequested(r.Header) {
+		if crypto.SSECopy.IsRequested(formValues) || crypto.SSECopy.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
 			return
 		}
 
-		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
+		if crypto.SSEC.IsRequested(formValues) && crypto.S3.IsRequested(formValues) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
 		}
 
-		if crypto.SSEC.IsRequested(r.Header) && crypto.S3KMS.IsRequested(r.Header) {
+		if crypto.SSEC.IsRequested(formValues) && crypto.S3KMS.IsRequested(formValues) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
 		}
@@ -1305,18 +1548,26 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			kmsCtx kms.Context
 		)
 		kind, _ := crypto.IsRequested(formValues)
-		switch kind {
-		case crypto.SSEC:
-			key, err = ParseSSECustomerHeader(formValues)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-		case crypto.S3KMS:
+		if crypto.S3KMS.IsRequested(formValues) {
+			kind = crypto.S3KMS
 			keyID, kmsCtx, err = crypto.S3KMS.ParseHTTP(formValues)
 			if err != nil {
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
+			}
+		} else {
+			switch kind {
+			case crypto.SSEC:
+				key, err = ParseSSECustomerHeader(formValues)
+				if err != nil {
+					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					return
+				}
+			case crypto.S3:
+				if err = crypto.S3.ParseHTTP(formValues); err != nil {
+					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					return
+				}
 			}
 		}
 
@@ -1386,6 +1637,12 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			return
 		}
 
+		// Check all copies together before starting the first batch.
+		if err := enforceBucketQuotaHard(ctx, bucket, n*int64(len(fanOutEntries))); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
 		// Set the correct hex md5sum for the fan-out stream.
 		fanOutOpts.MD5Hex = hex.EncodeToString(md5w.Sum(nil))
 
@@ -1399,10 +1656,10 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 
 			var done bool
 			if len(fanOutEntries) < concurrentSize {
-				objInfos, errs = fanOutPutObject(ctx, bucket, objectAPI, fanOutEntries, buf.Bytes()[:n], fanOutOpts)
+				objInfos, errs = fanOutPutObject(lockReq, bucket, objectAPI, fanOutEntries, buf.Bytes()[:n], fanOutOpts)
 				done = true
 			} else {
-				objInfos, errs = fanOutPutObject(ctx, bucket, objectAPI, fanOutEntries[:concurrentSize], buf.Bytes()[:n], fanOutOpts)
+				objInfos, errs = fanOutPutObject(lockReq, bucket, objectAPI, fanOutEntries[:concurrentSize], buf.Bytes()[:n], fanOutOpts)
 				fanOutEntries = fanOutEntries[concurrentSize:]
 			}
 
@@ -1411,15 +1668,6 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					fanOutResp = append(fanOutResp, minio.PutObjectFanOutResponse{
 						Key:   objInfo.Name,
 						Error: errs[i].Error(),
-					})
-					eventArgsList = append(eventArgsList, eventArgs{
-						EventName:    event.ObjectCreatedPost,
-						BucketName:   objInfo.Bucket,
-						Object:       ObjectInfo{Name: objInfo.Name},
-						ReqParams:    extractReqParams(r),
-						RespElements: extractRespElements(w),
-						UserAgent:    fmt.Sprintf("%s Silo-Fan-Out (failed: %v)", r.UserAgent(), errs[i]),
-						Host:         handlers.GetSourceIP(r),
 					})
 					continue
 				}
@@ -1435,7 +1683,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					EventName:    event.ObjectCreatedPost,
 					BucketName:   objInfo.Bucket,
 					Object:       objInfo,
-					ReqParams:    extractReqParams(r),
+					ReqParams:    extractReqParamsWithCred(r, region, cred),
 					RespElements: extractRespElements(w),
 					UserAgent:    r.UserAgent() + " " + "Silo-Fan-Out",
 					Host:         handlers.GetSourceIP(r),
@@ -1447,14 +1695,9 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			}
 		}
 
-		enc := json.NewEncoder(w)
-		for i, fanOutResp := range fanOutResp {
-			if err = enc.Encode(&fanOutResp); err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-
-			// Notify object created events.
+		// Notify all successful writes before streaming any responses.
+		// A response write error must not skip notifications for stored objects.
+		for i := range eventArgsList {
 			sendEvent(eventArgsList[i])
 
 			if eventArgsList[i].Object.NumVersions > int(scannerExcessObjectVersions.Load()) {
@@ -1463,7 +1706,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 					EventName:    event.ObjectManyVersions,
 					BucketName:   eventArgsList[i].Object.Bucket,
 					Object:       eventArgsList[i].Object,
-					ReqParams:    extractReqParams(r),
+					ReqParams:    extractReqParamsWithCred(r, region, cred),
 					RespElements: extractRespElements(w),
 					UserAgent:    r.UserAgent() + " " + "Silo-Fan-Out",
 					Host:         handlers.GetSourceIP(r),
@@ -1480,20 +1723,14 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			}
 		}
 
-		return
-	}
-
-	if formValues.Get(postPolicyBucketTagging) != "" {
-		tags, err := tags.ParseObjectXML(strings.NewReader(formValues.Get(postPolicyBucketTagging)))
-		if err != nil {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMalformedPOSTRequest), r.URL)
-			return
+		enc := json.NewEncoder(w)
+		for i := range fanOutResp {
+			if err := enc.Encode(&fanOutResp[i]); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
 		}
-		tagsStr := tags.String()
-		opts.UserDefined[xhttp.AmzObjectTagging] = tagsStr
-	} else {
-		// avoid user set an invalid tag using `X-Amz-Tagging`
-		delete(opts.UserDefined, xhttp.AmzObjectTagging)
+		return
 	}
 
 	objInfo, err := objectAPI.PutObject(ctx, bucket, object, pReader, opts)
@@ -1523,7 +1760,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 		EventName:    event.ObjectCreatedPost,
 		BucketName:   objInfo.Bucket,
 		Object:       objInfo,
-		ReqParams:    extractReqParams(r),
+		ReqParams:    extractReqParamsWithCred(r, region, cred),
 		RespElements: extractRespElements(w),
 		UserAgent:    r.UserAgent(),
 		Host:         handlers.GetSourceIP(r),
@@ -1534,7 +1771,7 @@ func (api objectAPIHandlers) PostPolicyBucketHandler(w http.ResponseWriter, r *h
 			EventName:    event.ObjectManyVersions,
 			BucketName:   objInfo.Bucket,
 			Object:       objInfo,
-			ReqParams:    extractReqParams(r),
+			ReqParams:    extractReqParamsWithCred(r, region, cred),
 			RespElements: extractRespElements(w),
 			UserAgent:    r.UserAgent(),
 			Host:         handlers.GetSourceIP(r),
@@ -1674,6 +1911,11 @@ func (api objectAPIHandlers) HeadBucketHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// A same-alias mirror needs a positive capability check before its first
+	// server-side copy. Older servers silently ignore the replay request header.
+	if r.Header.Get("X-Silo-Mirror-Write") == "probe" {
+		w.Header().Set("X-Silo-Mirror-Write", mirrorReplayActive)
+	}
 	writeResponse(w, http.StatusOK, nil, mimeXML)
 }
 
@@ -1696,6 +1938,13 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 	if s3Error := checkRequestAuthType(ctx, r, policy.DeleteBucketAction, bucket, ""); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
+	}
+
+	if len(r.Header.Values(mirrorReplayHeader)) != 0 {
+		if code := authorizeMirrorReplay(ctx, r, bucket, "", policy.DeleteBucketAction); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
 	}
 
 	forceDelete := false
@@ -1744,10 +1993,14 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 	}
 
 	// Attempt to delete bucket.
-	if err := objectAPI.DeleteBucket(ctx, bucket, DeleteBucketOptions{
-		Force:      forceDelete,
-		SRDeleteOp: getSRBucketDeleteOp(globalSiteReplicationSys.isEnabled()),
-	}); err != nil {
+	replicated := globalSiteReplicationSys.isEnabled()
+	var err error
+	if replicated {
+		err = globalSiteReplicationSys.deleteSRBucket(ctx, objectAPI, bucket, nil, forceDelete)
+	} else {
+		err = objectAPI.DeleteBucket(ctx, bucket, DeleteBucketOptions{Force: forceDelete})
+	}
+	if err != nil {
 		apiErr := toAPIError(ctx, err)
 		if _, ok := err.(BucketNotEmpty); ok {
 			if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) {
@@ -1766,17 +2019,19 @@ func (api objectAPIHandlers) DeleteBucketHandler(w http.ResponseWriter, r *http.
 		}
 	}
 
-	globalNotificationSys.DeleteBucketMetadata(ctx, bucket)
-	globalReplicationPool.Get().deleteResyncMetadata(ctx, bucket)
-
-	// Call site replication hook.
-	replLogIf(ctx, globalSiteReplicationSys.DeleteBucketHook(ctx, bucket, forceDelete))
+	if replicated {
+		replLogIf(ctx, globalSiteReplicationSys.DeleteBucketHook(ctx, objectAPI, bucket))
+	} else {
+		globalNotificationSys.DeleteBucketMetadata(ctx, bucket)
+		globalReplicationPool.Get().deleteResyncMetadata(ctx, bucket)
+	}
 
 	// Write success response.
 	writeSuccessNoContent(w)
 
 	sendEvent(eventArgs{
 		EventName:    event.BucketRemoved,
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		BucketName:   bucket,
 		ReqParams:    extractReqParams(r),
 		RespElements: extractRespElements(w),
@@ -1878,6 +2133,12 @@ func (api objectAPIHandlers) GetBucketObjectLockConfigHandler(w http.ResponseWri
 		return
 	}
 
+	// A failed creation can leave a durable configuration without a bucket.
+	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{NoMetadata: true}); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
 	config, _, err := globalBucketMetadataSys.GetObjectLockConfig(bucket)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -1910,14 +2171,14 @@ func (api objectAPIHandlers) PutBucketTaggingHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Check if bucket exists.
-	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+	if s3Error := checkRequestAuthType(ctx, r, policy.PutBucketTaggingAction, bucket, ""); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
 
-	if s3Error := checkRequestAuthType(ctx, r, policy.PutBucketTaggingAction, bucket, ""); s3Error != ErrNone {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+	// Check if bucket exists.
+	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 

@@ -25,7 +25,6 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
-	"sync/atomic"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
@@ -83,33 +82,6 @@ var supportedHeaders = []string{
 	xhttp.AmzStorageClass,
 	xhttp.AmzObjectTagging,
 	"expires",
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size",
-	ReplicationSsecChecksumHeader,
-	// Add more supported headers here.
-}
-
-// mapping of internal headers to allowed replication headers
-var validSSEReplicationHeaders = map[string]string{
-	"X-Minio-Internal-Server-Side-Encryption-Sealed-Key":     "X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Internal-Server-Side-Encryption-Iv":             "X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Internal-Encrypted-Multipart":                   "X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Internal-Actual-Object-Size":                    "X-Minio-Replication-Actual-Object-Size",
-	// Add more supported headers here.
-}
-
-// mapping of replication headers to internal headers
-var replicationToInternalHeaders = map[string]string{
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key":     "X-Minio-Internal-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv":             "X-Minio-Internal-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart":                   "X-Minio-Internal-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size":                    "X-Minio-Internal-Actual-Object-Size",
-	ReplicationSsecChecksumHeader:                               ReplicationSsecChecksumHeader,
 	// Add more supported headers here.
 }
 
@@ -141,7 +113,7 @@ var userMetadataKeyPrefixes = []string{
 
 // extractMetadataFromReq extracts metadata from HTTP header and HTTP queryString.
 func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[string]string, err error) {
-	metadata, err = extractMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
+	metadata, err = mergeMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +125,9 @@ func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[
 		if value, ok := getRequestHeaderOrQueryValue(r, name); ok {
 			metadata[name] = value
 		}
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
 	}
 	return metadata, nil
 }
@@ -200,6 +175,19 @@ func getRequestValues(values http.Header, name, preferred string) ([]string, boo
 }
 
 func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
+	metadata, err = mergeMetadata(ctx, mimesHeader...)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
+	}
+	return metadata, nil
+}
+
+// mergeMetadata combines and normalizes the fields. Callers check the size
+// after resolving overrides so only the effective values count.
+func mergeMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
 	metadata = make(map[string]string)
 
 	for _, hdr := range mimesHeader {
@@ -244,7 +232,7 @@ func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (
 	return metadata, nil
 }
 
-// extractMetadata extracts metadata from map values.
+// extractMetadataFromMime adds supported fields to the caller's metadata.
 func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[string]string) error {
 	if v == nil {
 		bugLogIf(ctx, errInvalidArgument)
@@ -307,11 +295,18 @@ func extractReplicationMetadataFromMime(ctx context.Context, v textproto.MIMEHea
 	return nil
 }
 
-// Returns access credentials in the request Authorization header.
+// getReqAccessCred follows the V2/V4 precedence of getRequestAuthType using
+// the already parsed request. A failed lookup can return a nonempty credential.
 func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
+	var code APIErrorCode
+	switch {
+	case isRequestSignatureV2(r), isRequestPresignedSignatureV2(r):
+		cred, _, code = getReqAccessKeyV2(r)
+	case isRequestSignatureV4(r), isRequestPresignedSignatureV4(r):
+		cred, _, code = getReqAccessKeyV4(r, region, serviceS3)
+	}
+	if code != ErrNone {
+		return auth.Credentials{}
 	}
 	return cred
 }
@@ -323,8 +318,12 @@ func extractReqParams(r *http.Request) map[string]string {
 	}
 
 	region := globalSite.Region()
-	cred := getReqAccessCred(r, region)
+	return extractReqParamsWithCred(r, region, getReqAccessCred(r, region))
+}
 
+// extractReqParamsWithCred also serves POST uploads, whose signer is known
+// only after verifying the form policy.
+func extractReqParamsWithCred(r *http.Request, region string, cred auth.Credentials) map[string]string {
 	principalID := cred.AccessKey
 	if cred.ParentUser != "" {
 		principalID = cred.ParentUser
@@ -370,7 +369,11 @@ func trimAwsChunkedContentEncoding(contentEnc string) (trimmedContentEnc string)
 	}
 	var newEncs []string
 	for enc := range strings.SplitSeq(contentEnc, ",") {
-		if enc != streamingContentEncoding {
+		// Content-Encoding is a comma separated list with optional
+		// whitespace around each coding, and coding names are
+		// case-insensitive, e.g. "gzip, aws-chunked".
+		enc = strings.TrimSpace(enc)
+		if !strings.EqualFold(enc, streamingContentEncoding) {
 			newEncs = append(newEncs, enc)
 		}
 	}
@@ -393,7 +396,7 @@ func collectInternodeStats(f http.HandlerFunc) http.HandlerFunc {
 
 func collectAPIStats(api string, f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+		resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 		if err != nil {
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 
@@ -437,21 +440,15 @@ func getResource(path string, host string, domains []string) (string, error) {
 		return path, nil
 	}
 
-	// If virtual-host-style is enabled construct the "resource" properly.
-	xhost, err := xnet.ParseHost(host)
-	if err != nil {
+	// Validate the host, but match its original spelling just as the router does.
+	if _, err := xnet.ParseHost(host); err != nil {
 		return "", err
 	}
 
 	for _, domain := range domains {
-		if xhost.Name == minioReservedBucket+"."+domain {
-			continue
+		if bucket, ok := virtualHostBucket(host, domain); ok {
+			return SlashSeparator + pathJoin(bucket, path), nil
 		}
-		if !strings.HasSuffix(xhost.Name, "."+domain) {
-			continue
-		}
-		bucket := strings.TrimSuffix(xhost.Name, "."+domain)
-		return SlashSeparator + pathJoin(bucket, path), nil
 	}
 	return path, nil
 }
@@ -506,7 +503,7 @@ func errorResponseHandler(w http.ResponseWriter, r *http.Request) {
 		}, r.URL)
 	default:
 		defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-		defer atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+		defer globalHTTPStats.rejectedRequestsInvalid.Add(1)
 
 		// When we are not running in S3 Express mode, generate appropriate error
 		// for x-amz-write-offset HEADER specified.
